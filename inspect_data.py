@@ -16,6 +16,18 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, Tabl
 
 LOCATION_OPTIONS = ["Store", "VM", "NSL", "DAM"]
 VARIANT_KEY_CANDIDATES = ["barcode", "ean", "ean_13", "ean_14", "gtin"]
+
+# Explicit D365 column name constants — used for exact-first header resolution.
+# These must match the literal header strings in the D365 journal export (after strip).
+D365_ITEM = "Item number"
+D365_NAME = "Product name"
+D365_SIZE = "Size"
+D365_WH = "Warehouse"
+D365_EXPECTED = "On-hand"
+D365_COUNTED = "Counted"
+D365_QUANTITY = "Quantity"
+# Priority order for the inventory count column — checked left to right by exact name.
+D365_QTY_PRIORITY = [D365_COUNTED, D365_QUANTITY, D365_EXPECTED]
 DISPOSITION_TO_LOCATION = {
     "sellable": "Store",
     "on_display": "VM",
@@ -310,6 +322,9 @@ def load_nedap_file(file_obj, key_mode: str = "variant") -> pd.DataFrame:
     except Exception as exc:
         raise ValueError(f"Unable to read Nedap file: {exc}") from exc
 
+    # Strip all header whitespace immediately (same defence as D365 loader).
+    df.columns = df.columns.str.strip()
+
     if key_mode == "item":
         variant_col = find_first_column(df.columns, ["code", "item number", "product id", "sku", "item"])
     else:
@@ -318,7 +333,8 @@ def load_nedap_file(file_obj, key_mode: str = "variant") -> pd.DataFrame:
     if not variant_col:
         # Safe fallback for test files where only style/SKU identifiers are available.
         variant_col = find_first_column(df.columns, ["code", "item number", "product id", "sku", "item"])
-    qty_col = find_first_column(df.columns, ["quantity", "counted", "qty", "count"])
+    # Use unambiguous full-word stems only \u2014 avoid "count" substring which matches "Discount" etc.
+    qty_col = find_first_column(df.columns, ["quantity", "counted", "qty"])
     disposition_col = find_first_column(df.columns, ["disposition", "status", "state", "virtual location"])
     desc_col = find_first_column(df.columns, ["article", "product name", "style", "option", "item name"])
     color_col = find_first_column(df.columns, ["color", "colour"])
@@ -366,18 +382,53 @@ def load_nedap_file(file_obj, key_mode: str = "variant") -> pd.DataFrame:
     )
 
 
+def _resolve_d365_qty_col(columns: pd.Index) -> Optional[str]:
+    """Return the inventory count column from a D365 header list.
+
+    Resolution order (strict → fuzzy):
+    1. Exact string match against D365_QTY_PRIORITY constants.
+    2. Fuzzy match via find_first_column as a last resort, but using only
+       unambiguous full-word candidates (never the substring 'count' which
+       would false-match 'Discount', 'Size', etc.).
+    """
+    col_map = {col.strip(): col for col in columns}
+    for candidate in D365_QTY_PRIORITY:
+        if candidate in col_map:
+            return col_map[candidate]
+    # Fuzzy fallback — only full-word stems, no 'count' substring.
+    return find_first_column(columns, ["counted", "quantity", "onhand", "on hand"])
+
+
 def load_d365_file(file_obj, mapped_location: str) -> Tuple[pd.DataFrame, str]:
     try:
         df = pd.read_excel(file_obj)
     except Exception as exc:
         raise ValueError(f"Unable to read D365 file '{file_obj.name}': {exc}") from exc
 
+    # Strip all header whitespace immediately — prevents index-shifting from
+    # leading/trailing spaces that cause fuzzy column resolution to misfire.
+    df.columns = df.columns.str.strip()
+
+    # --- Key column (GTIN/Barcode or Item number fallback) ---
     variant_col = find_first_column(df.columns, VARIANT_KEY_CANDIDATES)
-    fallback_item_col = find_first_column(df.columns, ["item number", "item", "sku", "product id", "code"])
-    qty_col = find_first_column(df.columns, ["counted", "quantity", "qty", "count"])
-    desc_col = find_first_column(df.columns, ["product name", "item name", "article", "style", "option"])
+    # Exact-first lookup for Item number before any fuzzy fallback.
+    fallback_item_col = (
+        D365_ITEM if D365_ITEM in df.columns
+        else find_first_column(df.columns, ["item number", "item", "sku", "product id", "code"])
+    )
+
+    # --- Quantity column: strict priority, never partial-substring match ---
+    qty_col = _resolve_d365_qty_col(df.columns)
+
+    # --- Descriptor columns: exact-first, then fuzzy ---
+    desc_col = (
+        D365_NAME if D365_NAME in df.columns
+        else find_first_column(df.columns, ["product name", "item name", "article", "option"])
+    )
     color_col = find_first_column(df.columns, ["color", "colour"])
-    size_col = find_first_column(df.columns, ["size"])
+    # Size must resolve to the literal Size column only — never falls back to a
+    # numeric column like Counted/Quantity that could share a short normalized key.
+    size_col = D365_SIZE if D365_SIZE in df.columns else find_first_column(df.columns, ["size"])
 
     key_mode = "variant"
     if not variant_col and fallback_item_col:
@@ -389,7 +440,9 @@ def load_d365_file(file_obj, mapped_location: str) -> Tuple[pd.DataFrame, str]:
 
     if not variant_col or not qty_col:
         raise ValueError(
-            f"D365 file '{file_obj.name}' must include a variant key column (Barcode/EAN/EAN_13/EAN_14/GTIN or Item number fallback) and quantity columns."
+            f"D365 file '{file_obj.name}' must include a variant key column "
+            f"(Barcode/EAN/EAN_13/EAN_14/GTIN or Item number fallback) and a quantity column "
+            f"('{D365_COUNTED}', '{D365_QUANTITY}', or '{D365_EXPECTED}')."
         )
 
     working = pd.DataFrame(
