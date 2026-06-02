@@ -34,46 +34,23 @@ DISPOSITION_TO_LOCATION = {
     "lent": "NSL",
     "damaged": "DAM",
 }
-LOCATION_TO_DISPOSITION = {
-    "Store": "sellable",
-    "VM": "on_display",
-    "NSL": "lent",
-    "DAM": "damaged",
-}
+# LOCATION_TO_DISPOSITION removed — no longer used after Nedap Disposition column
+# was eliminated from the flat join.
 
-SOURCE_PENDING_JOURNAL = "Pending D365 Journal Posting / Inter-disposition Shift"
+SOURCE_PENDING_JOURNAL = "Net-Zero Cross-Location Variance"
+SOURCE_SYMMETRICAL_TRANSFER = "Inter-Location Displacement (Symmetrical Transfer)"
 SOURCE_MISALIGNMENT = "Disposition Misalignment"
 SOURCE_OVERCOUNT = "Nedap Physical Over-count"
 SOURCE_LEDGER_DEFICIT = "D365 Ledger Discrepancy"
 SOURCE_MATCH = "Balanced Match"
 
 ROOT_CAUSE_ALL = "All"
-ROOT_CAUSE_PENDING = "Pending Journal / Inter-disposition"
+ROOT_CAUSE_PENDING = "Cross-Location Net-Zero Variances"
 ROOT_CAUSE_MISALIGNMENT = "Disposition Misalignments"
 ROOT_CAUSE_DEFICIT = "Pure Floor Deficits"
 ROOT_CAUSE_SURPLUS = "Pure Floor Surplus"
 
-ACTION_PENDING_JOURNAL = (
-    "Inter-disposition Shift: Physical tags match total system assets but are in the wrong "
-    "sub-location. Action: Post all pending D365 inventory journals to automatically balance "
-    "the virtual buckets."
-)
-ACTION_DEFICIT = (
-    "Missing Item: System expected stock but no tags were scanned. "
-    "Action: Use iD Cloud Find Mode to search for this specific variation on the shop floor and backrooms."
-)
-ACTION_SURPLUS = (
-    "Unregistered Tag: Physically scanned but missing from the D365 ledger. "
-    "Action: Use iD Cloud Identify feature to check item history or verify if it belongs to an unreceived Transfer Order."
-)
-ACTION_DEFICIT_PARTIAL = (
-    "Ledger Deficit: Fewer tags scanned than D365 expects at this location. "
-    "Action: Perform a targeted recount and trace any open outbound movements or transfer orders."
-)
-ACTION_SURPLUS_PARTIAL = (
-    "Physical Over-count: More tags scanned than D365 expects at this location. "
-    "Action: Validate inbound posting timing and confirm whether a journal is pending."
-)
+ACTION_SYMMETRICAL_TRANSFER = "🔄 Balanced shift found across buckets. No physical action required on the floor; simply post pending journals."
 ACTION_MATCH = "No action required. Counts are fully aligned."
 
 EXAMPLE_NEDAP_FILE = "count-MICV-Store-ONIT_Milan_Vittorio_Emanuele-202606010637_UTC.xlsx"
@@ -120,10 +97,6 @@ def inject_custom_css() -> None:
             .status-missing {
                 background-color: #fde9ea;
                 color: #a1303b;
-            }
-            .status-misalignment {
-                background-color: #f2e8ff;
-                color: #5a2f82;
             }
         </style>
         """,
@@ -201,6 +174,7 @@ def extract_workbook_properties(file_path: Path) -> Tuple[Optional[datetime], Op
 def extract_d365_journal_date_range(file_path: Path) -> str:
     try:
         df = pd.read_excel(file_path, nrows=100000)
+        df.columns = df.columns.str.strip()  # same defence as load_d365_file
         date_col = find_first_column(df.columns, ["date", "journal date", "posting date", "created date"])
         if not date_col:
             return "-"
@@ -345,10 +319,16 @@ def load_nedap_file(file_obj, key_mode: str = "variant") -> pd.DataFrame:
             "Nedap file must include a variant key column (Barcode/EAN/EAN_13/EAN_14/GTIN) and quantity column."
         )
 
+    if disposition_col:
+        nedap_input_disposition = df[disposition_col].astype(str).str.strip()
+    else:
+        nedap_input_disposition = pd.Series([""] * len(df), index=df.index)
+
     working = pd.DataFrame(
         {
             "GTIN/Barcode": df[variant_col].apply(normalize_identifier),
             "Nedap Count": pd.to_numeric(df[qty_col], errors="coerce").fillna(0),
+            "Nedap Input Disposition": nedap_input_disposition,
             "Item Description": (df[desc_col].astype(str).str.strip() if desc_col else ""),
             "Variant (Color/Size)": (
                 df.apply(
@@ -375,6 +355,7 @@ def load_nedap_file(file_obj, key_mode: str = "variant") -> pd.DataFrame:
         .agg(
             {
                 "Nedap Count": "sum",
+                "Nedap Input Disposition": "first",
                 "Item Description": "first",
                 "Variant (Color/Size)": "first",
             }
@@ -399,7 +380,7 @@ def _resolve_d365_qty_col(columns: pd.Index) -> Optional[str]:
     return find_first_column(columns, ["counted", "quantity", "onhand", "on hand"])
 
 
-def load_d365_file(file_obj, mapped_location: str) -> Tuple[pd.DataFrame, str]:
+def load_d365_file(file_obj, mapped_location: str) -> Tuple[pd.DataFrame, str, pd.DataFrame]:
     try:
         df = pd.read_excel(file_obj)
     except Exception as exc:
@@ -449,6 +430,7 @@ def load_d365_file(file_obj, mapped_location: str) -> Tuple[pd.DataFrame, str]:
         {
             "GTIN/Barcode": df[variant_col].apply(normalize_identifier),
             "D365 Count": pd.to_numeric(df[qty_col], errors="coerce").fillna(0),
+            "D365 Expected Location": mapped_location,
             "Item Description": (df[desc_col].astype(str).str.strip() if desc_col else ""),
             "Variant (Color/Size)": (
                 df.apply(
@@ -470,12 +452,23 @@ def load_d365_file(file_obj, mapped_location: str) -> Tuple[pd.DataFrame, str]:
         .agg(
             {
                 "D365 Count": "sum",
+                "D365 Expected Location": "first",
                 "Item Description": "first",
                 "Variant (Color/Size)": "first",
             }
         )
     )
-    return aggregated, key_mode
+
+    audit_profile = pd.DataFrame(columns=["Size Numeric", "Quantity Numeric"])
+    if size_col:
+        audit_profile = pd.DataFrame(
+            {
+                "Size Numeric": pd.to_numeric(df[size_col], errors="coerce"),
+                "Quantity Numeric": pd.to_numeric(df[qty_col], errors="coerce"),
+            }
+        )
+
+    return aggregated, key_mode, audit_profile
 
 
 def get_reconciliation_status(delta: float) -> str:
@@ -529,41 +522,155 @@ def compute_discrepancy_source(df: pd.DataFrame) -> pd.DataFrame:
     return working
 
 
-def build_location_delta_maps(df: pd.DataFrame) -> Tuple[Dict[str, Set[str]], Dict[str, Set[str]]]:
-    positive_map: Dict[str, Set[str]] = {}
-    negative_map: Dict[str, Set[str]] = {}
-
-    for key, group in df.groupby("GTIN/Barcode"):
-        positive_map[key] = set(group.loc[group["Delta"] > 0, "Location/Disposition"].astype(str).tolist())
-        negative_map[key] = set(group.loc[group["Delta"] < 0, "Location/Disposition"].astype(str).tolist())
-
-    return positive_map, negative_map
-
-
-def suggested_retail_action(row: pd.Series, _positive_map: Dict[str, Set[str]], _negative_map: Dict[str, Set[str]]) -> str:
+def suggested_retail_action(row: pd.Series) -> str:
     source = row["Discrepancy Source"]
 
     if source == SOURCE_PENDING_JOURNAL:
-        return ACTION_PENDING_JOURNAL
+        d365_expected_location = str(row.get("D365 Expected Location", row.get("Location/Disposition", ""))).strip() or "-"
+        return (
+            f"This item has offsetting variance across locations (net zero globally) while D365 expects this line in `{d365_expected_location}`. "
+            "Action: Verify location mapping and posting alignment in D365 before taking floor action."
+        )
+
+    if source == SOURCE_SYMMETRICAL_TRANSFER:
+        return ACTION_SYMMETRICAL_TRANSFER
 
     if row["Nedap Count"] == 0 and row["D365 Count"] > 0:
-        return ACTION_DEFICIT
+        d365_expected_location = str(row.get("D365 Expected Location", row.get("Location/Disposition", ""))).strip() or "-"
+        return (
+            f"Item missing from physical count for `{d365_expected_location}`. "
+            f"Action: Use iD Cloud 'Find Mode' to search."
+        )
 
     if row["Nedap Count"] > 0 and row["D365 Count"] == 0:
-        return ACTION_SURPLUS
+        d365_expected_location = str(row.get("D365 Expected Location", row.get("Location/Disposition", ""))).strip() or "-"
+        return (
+            f"Item found on floor but not in D365 `{d365_expected_location}` ledger. "
+            f"Action: Investigate unreceived Transfer Orders."
+        )
 
     if row["Delta"] < 0:
-        return ACTION_DEFICIT_PARTIAL
+        d365_expected_location = str(row.get("D365 Expected Location", row.get("Location/Disposition", ""))).strip() or "-"
+        return (
+            f"Ledger Deficit: Fewer tags scanned than D365 expects at `{d365_expected_location}`. "
+            f"Action: Perform a targeted recount and trace any open outbound movements or transfer orders."
+        )
 
     if row["Delta"] > 0:
-        return ACTION_SURPLUS_PARTIAL
+        d365_expected_location = str(row.get("D365 Expected Location", row.get("Location/Disposition", ""))).strip() or "-"
+        return (
+            f"Physical Over-count: More tags scanned than D365 expects at `{d365_expected_location}`. "
+            f"Action: Validate inbound posting timing and confirm whether a journal is pending."
+        )
 
     return ACTION_MATCH
+
+
+def _clean_action_text(value: str) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+
+    # Strip lightweight markdown artifacts and loose escapes for plain-text output.
+    text = text.replace("\\", "")
+    text = re.sub(r"\[(.*?)\]\((.*?)\)", r"\1", text)
+    text = text.replace("[", "").replace("]", "")
+    text = text.replace("`", "")
+    text = text.replace("*", "")
+    text = re.sub(r"\s+", " ", text).strip()
+
+    chunks = [chunk.strip() for chunk in re.split(r"(?<=[.!?])\s+", text) if chunk.strip()]
+    if not chunks:
+        return text
+
+    deduped = []
+    seen = set()
+    for chunk in chunks:
+        key = normalize_text(chunk)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(chunk)
+    return " ".join(deduped)
+
+
+def verify_reconciliation_integrity(view_df: pd.DataFrame, d365_audit_df: pd.DataFrame) -> Tuple[pd.DataFrame, bool]:
+    working = view_df.copy()
+    if "Virtual Location" not in working.columns and "Location/Disposition" in working.columns:
+        working["Virtual Location"] = working["Location/Disposition"]
+
+    if "Nedap Input Disposition" not in working.columns and "Location/Disposition" in working.columns:
+        working["Nedap Input Disposition"] = ""
+
+    if "D365 Expected Location" not in working.columns and "Location/Disposition" in working.columns:
+        working["D365 Expected Location"] = working["Location/Disposition"]
+
+    # A) Symmetrical Offset Sifting (Cross-Bucket Balance Check)
+    non_zero = working[working["Delta"].ne(0)]
+    group_cols = ["GTIN/Barcode", "Item Description", "Variant (Color/Size)"]
+    for _, group in non_zero.groupby(group_cols, dropna=False):
+        if group["Virtual Location"].nunique() < 2:
+            continue
+
+        positive_rows = list(group[group["Delta"] > 0].sort_values("Delta", ascending=False).index)
+        negative_rows = list(group[group["Delta"] < 0].sort_values("Delta", ascending=True).index)
+        paired_rows = []
+        used_negative = set()
+        for pos_idx in positive_rows:
+            pos_delta = abs(float(working.at[pos_idx, "Delta"]))
+            neg_idx = next(
+                (
+                    candidate_idx
+                    for candidate_idx in negative_rows
+                    if candidate_idx not in used_negative and abs(float(working.at[candidate_idx, "Delta"])) == pos_delta
+                ),
+                None,
+            )
+            if neg_idx is None:
+                continue
+            used_negative.add(neg_idx)
+            paired_rows.extend([pos_idx, neg_idx])
+
+            positive_location = str(working.at[pos_idx, "Virtual Location"])
+            negative_location = str(working.at[neg_idx, "Virtual Location"])
+            working.at[pos_idx, "Discrepancy Source"] = SOURCE_PENDING_JOURNAL
+            working.at[neg_idx, "Discrepancy Source"] = SOURCE_PENDING_JOURNAL
+            working.at[pos_idx, "Root Cause Group"] = ROOT_CAUSE_PENDING
+            working.at[neg_idx, "Root Cause Group"] = ROOT_CAUSE_PENDING
+            working.at[pos_idx, "D365 Expected Location"] = negative_location
+            working.at[neg_idx, "D365 Expected Location"] = positive_location
+
+        if not paired_rows:
+            continue
+
+    # Recompute the suggested action text from corrected row values.
+    if "Suggested Retail Action" in working.columns:
+        working["Suggested Retail Action"] = working.apply(suggested_retail_action, axis=1)
+
+    # B) Mathematical Plausibility & Column Shifting Audit
+    if not d365_audit_df.empty:
+        comparable = d365_audit_df.dropna(subset=["Size Numeric", "Quantity Numeric"]).copy()
+        if len(comparable) >= 10:
+            mirror_ratio = (comparable["Size Numeric"] == comparable["Quantity Numeric"]).mean()
+            if mirror_ratio > 0.8:
+                st.warning(
+                    "Data Ingestion Disruption: Quantity metrics show high correlation with item sizes. "
+                    "Please check column mappings before relying on these figures."
+                )
+                return working, False
+
+    # C) Dynamic Text De-duplication Layer
+    if "Suggested Retail Action" in working.columns:
+        working["Suggested Retail Action"] = working["Suggested Retail Action"].apply(_clean_action_text)
+
+    return working, True
 
 
 def build_styled_table(df: pd.DataFrame) -> Styler:
     def row_style(row: pd.Series):
         source = row["Discrepancy Source"]
+        if source == SOURCE_SYMMETRICAL_TRANSFER:
+            return ["background-color: #e6f4ff; color: #0f4c81;"] * len(row)
         if source == SOURCE_PENDING_JOURNAL:
             return ["background-color: #f2e8ff; color: #5a2f82;"] * len(row)
         if source == SOURCE_MISALIGNMENT:
@@ -613,19 +720,31 @@ def _table_from_dataframe(df: pd.DataFrame, columns: Iterable[str], max_rows: in
             + [Paragraph("", styles["table_cell"]) for _ in table_columns[1:]]
         )
 
+    # Usable A4 width: 210mm - 10mm left - 10mm right = 190mm.
+    # Widths below are preferred defaults; we auto-scale down if the selected
+    # column set exceeds printable width to avoid right-edge clipping.
     col_widths_map = {
         "GTIN/Barcode": 26 * mm,
-        "Item Description": 42 * mm,
-        "Variant (Color/Size)": 25 * mm,
-        "Location/Disposition": 21 * mm,
-        "Nedap Count": 16 * mm,
-        "D365 Count": 16 * mm,
-        "Delta": 14 * mm,
-        "Abs Delta": 14 * mm,
-        "Discrepancy Source": 28 * mm,
-        "Suggested Retail Action": 58 * mm,
+        "Item Description": 36 * mm,
+        "Variant (Color/Size)": 22 * mm,
+        "Virtual Location": 20 * mm,
+        "Nedap Input Disposition": 24 * mm,
+        "D365 Expected Location": 24 * mm,
+        "Location/Disposition": 18 * mm,
+        "Nedap Count": 15 * mm,
+        "D365 Count": 15 * mm,
+        "Delta": 13 * mm,
+        "Abs Delta": 13 * mm,
+        "Discrepancy Source": 32 * mm,
+        "Suggested Retail Action": 114 * mm,
     }
     col_widths = [col_widths_map.get(col, 20 * mm) for col in table_columns]
+
+    usable_width = 190 * mm
+    total_width = sum(col_widths)
+    if total_width > usable_width and total_width > 0:
+        scale = usable_width / total_width
+        col_widths = [width * scale for width in col_widths]
 
     table = Table(rows, colWidths=col_widths, repeatRows=1)
     style_commands = [
@@ -642,6 +761,7 @@ def _table_from_dataframe(df: pd.DataFrame, columns: Iterable[str], max_rows: in
     if "Discrepancy Source" in table_columns:
         source_idx = table_columns.index("Discrepancy Source")
         source_color_map = {
+            SOURCE_SYMMETRICAL_TRANSFER: "#e6f4ff",
             SOURCE_PENDING_JOURNAL: "#f2e8ff",
             SOURCE_MISALIGNMENT: "#e8eaff",
             SOURCE_OVERCOUNT: "#fff7e6",
@@ -797,8 +917,10 @@ def to_pdf_bytes(
 
     story.append(Spacer(1, 6))
     story.append(Paragraph("Priority Discrepancies (Top 30)", styles["h2"]))
-    # Exclude inter-disposition shifts — they are net-zero and not real inventory gaps.
-    discrepancy_pdf = discrepancy_df[discrepancy_df["Discrepancy Source"].ne(SOURCE_PENDING_JOURNAL)].copy()
+    # Exclude transfer-type shifts — they are balancing movements, not real inventory gaps.
+    discrepancy_pdf = discrepancy_df[
+        ~discrepancy_df["Discrepancy Source"].isin([SOURCE_PENDING_JOURNAL, SOURCE_SYMMETRICAL_TRANSFER])
+    ].copy()
     discrepancy_pdf["Abs Delta"] = discrepancy_pdf["Delta"].abs()
     discrepancy_pdf = discrepancy_pdf.sort_values("Abs Delta", ascending=False)
     story.append(
@@ -808,7 +930,9 @@ def to_pdf_bytes(
                 "GTIN/Barcode",
                 "Item Description",
                 "Variant (Color/Size)",
-                "Location/Disposition",
+                "Virtual Location",
+                "Nedap Input Disposition",
+                "D365 Expected Location",
                 "Nedap Count",
                 "D365 Count",
                 "Delta",
@@ -827,7 +951,9 @@ def to_pdf_bytes(
             discrepancy_df,
             columns=[
                 "GTIN/Barcode",
-                "Location/Disposition",
+                "Virtual Location",
+                "Nedap Input Disposition",
+                "D365 Expected Location",
                 "Discrepancy Source",
                 "Suggested Retail Action",
             ],
@@ -909,12 +1035,14 @@ def main() -> None:
         file_location_map[file_obj.name] = selected_location
 
     d365_aggregates = []
+    d365_audit_profiles = []
     d365_key_modes: Set[str] = set()
     for file_obj in d365_files:
         mapped_location = file_location_map[file_obj.name]
         try:
-            d365_part, key_mode = load_d365_file(file_obj, mapped_location)
+            d365_part, key_mode, audit_profile = load_d365_file(file_obj, mapped_location)
             d365_aggregates.append(d365_part)
+            d365_audit_profiles.append(audit_profile)
             d365_key_modes.add(key_mode)
         except ValueError as exc:
             st.error(str(exc))
@@ -966,6 +1094,16 @@ def main() -> None:
     )
     reconciled["Location/Disposition"] = reconciled["Location/Disposition"].fillna("Store")
 
+    if "Nedap Input Disposition" not in reconciled.columns:
+        reconciled["Nedap Input Disposition"] = reconciled["Location/Disposition"]
+    else:
+        reconciled["Nedap Input Disposition"] = reconciled["Nedap Input Disposition"].fillna(reconciled["Location/Disposition"])
+
+    if "D365 Expected Location" not in reconciled.columns:
+        reconciled["D365 Expected Location"] = reconciled["Location/Disposition"]
+    else:
+        reconciled["D365 Expected Location"] = reconciled["D365 Expected Location"].fillna(reconciled["Location/Disposition"])
+
     reconciled["Delta"] = reconciled["Nedap Count"] - reconciled["D365 Count"]
     reconciled["Status"] = reconciled["Delta"].apply(get_reconciliation_status)
 
@@ -977,6 +1115,8 @@ def main() -> None:
             "Item Description",
             "Variant (Color/Size)",
             "Location/Disposition",
+            "Nedap Input Disposition",
+            "D365 Expected Location",
             "Nedap Count",
             "D365 Count",
             "Delta",
@@ -986,23 +1126,95 @@ def main() -> None:
         ]
     ].copy()
 
+    view_df["Virtual Location"] = view_df["D365 Expected Location"].fillna(view_df["Location/Disposition"])
+    view_df["Nedap Input Disposition"] = view_df["Nedap Input Disposition"].fillna(view_df["Location/Disposition"])
+    view_df["D365 Expected Location"] = view_df["D365 Expected Location"].fillna(view_df["Location/Disposition"])
+
     view_df["Suggested Retail Action"] = view_df.apply(
-        lambda row: suggested_retail_action(row, {}, {}),
-        axis=1,
+        suggested_retail_action, axis=1
     )
+
+    d365_audit_df = (
+        pd.concat(d365_audit_profiles, ignore_index=True)
+        if d365_audit_profiles
+        else pd.DataFrame(columns=["Size Numeric", "Quantity Numeric"])
+    )
+    view_df, integrity_ok = verify_reconciliation_integrity(view_df, d365_audit_df)
+    if not integrity_ok:
+        return
 
     view_df = view_df.sort_values(by="Delta", key=lambda s: s.abs(), ascending=False)
 
-    total_nedap = int(view_df["Nedap Count"].sum())
-    total_d365 = int(view_df["D365 Count"].sum())
-    net_variance = int(view_df["Delta"].sum())
-    match_rate = (view_df["Status"].eq("Match").mean() * 100) if not view_df.empty else 0
+    total_expected = int(view_df["D365 Count"].sum())
+    total_scanned = int(view_df["Nedap Count"].sum())
+    unique_expected_items = int(view_df.loc[view_df["D365 Count"].gt(0), "GTIN/Barcode"].nunique())
+    unique_scanned_items = int(view_df.loc[view_df["Nedap Count"].gt(0), "GTIN/Barcode"].nunique())
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Total Items Scanned (Nedap)", f"{total_nedap:,}")
-    m2.metric("Total Expected (D365)", f"{total_d365:,}")
-    m3.metric("Net Variance (Delta Units)", f"{net_variance:+,}")
-    m4.metric("Overall Match Rate %", f"{match_rate:.1f}%")
+    item_rollup = (
+        view_df.groupby("GTIN/Barcode", as_index=False)
+        .agg({"Nedap Count": "sum", "D365 Count": "sum"})
+    )
+    item_rollup = item_rollup[item_rollup["D365 Count"].gt(0)].copy()
+    item_rollup["Item Delta"] = item_rollup["Nedap Count"] - item_rollup["D365 Count"]
+
+    matched_rows = view_df[view_df["Discrepancy Source"].eq(SOURCE_MATCH)]
+    mismatch_rows = view_df[view_df["Discrepancy Source"].ne(SOURCE_MATCH)]
+    surplus_rows = view_df[view_df["Status"].eq("Surplus")]
+    missing_rows = view_df[view_df["Status"].eq("Missing")]
+
+    total_matched_items = int(item_rollup["Item Delta"].eq(0).sum())
+    total_mismatched_items = int(item_rollup["Item Delta"].ne(0).sum())
+    total_overages = int(surplus_rows["Delta"].clip(lower=0).sum())
+    total_underages = int(missing_rows["Delta"].abs().sum())
+    total_mismatched_quantity = int(total_overages + total_underages)
+    total_matched_quantity = int(max(total_expected - total_underages, 0))
+
+    def pct_qty(value: int) -> str:
+        return f"{(value / total_expected * 100):.1f}%" if total_expected else "0.0%"
+
+    def pct_items(value: int) -> str:
+        return f"{(value / unique_expected_items * 100):.1f}%" if unique_expected_items else "0.0%"
+
+    st.subheader("Executive Summary")
+    st.caption("Nedap provides RFID scanned counts, while D365 is treated as the expected baseline and variance source.")
+    s1, s2, s3, s4 = st.columns(4)
+    s1.metric("Total Expected Units (D365)", f"{total_expected:,}")
+    s2.metric("Total Scanned Units (Nedap)", f"{total_scanned:,}")
+    s3.metric("Total Unique Items Expected", f"{unique_expected_items:,}")
+    s4.metric("Total Unique Items Scanned", f"{unique_scanned_items:,}")
+
+    s5, s6, s7, s8 = st.columns(4)
+    s5.metric("Total Matched Items", f"{total_matched_items:,}", delta=pct_items(total_matched_items))
+    s6.metric("Total Matched Quantity", f"{total_matched_quantity:,}", delta=pct_qty(total_matched_quantity))
+    s7.metric("Total Mismatched Items", f"{total_mismatched_items:,}", delta=pct_items(total_mismatched_items))
+    s8.metric("Total Mismatched Quantity", f"{total_mismatched_quantity:,}", delta=pct_qty(total_mismatched_quantity))
+
+    s9, s10, s11, s12 = st.columns(4)
+    s9.metric("Total Overages [Surplus]", f"{total_overages:,}", delta=pct_qty(total_overages))
+    s10.metric("Total Underages [Deficits]", f"{total_underages:,}", delta=pct_qty(total_underages))
+    s11.metric("Net Variance", f"{int(view_df['Delta'].sum()):+,}")
+    s12.metric("Match Rate %", f"{(total_matched_items / unique_expected_items * 100 if unique_expected_items else 0):.1f}%")
+
+    breakdown = (
+        view_df.assign(
+            Matched_Qty=view_df[["Nedap Count", "D365 Count"]].min(axis=1),
+            Overage_Qty=view_df["Delta"].where(view_df["Delta"].gt(0), 0),
+            Underage_Qty=view_df["Delta"].abs().where(view_df["Delta"].lt(0), 0),
+        )
+        .groupby("Virtual Location", as_index=False)
+        .agg({"Matched_Qty": "sum", "Overage_Qty": "sum", "Underage_Qty": "sum", "Delta": "sum"})
+        .rename(columns={"Matched_Qty": "Matched Qty", "Overage_Qty": "Overage Qty", "Underage_Qty": "Underage Qty", "Delta": "Net Variance"})
+    )
+    if not breakdown.empty:
+        breakdown["Virtual Location"] = pd.Categorical(breakdown["Virtual Location"], categories=LOCATION_OPTIONS, ordered=True)
+        breakdown = breakdown.sort_values("Virtual Location")
+
+    st.caption("Virtual Location Breakdown")
+    st.dataframe(
+        breakdown[["Virtual Location", "Matched Qty", "Overage Qty", "Underage Qty", "Net Variance"]],
+        width="stretch",
+        hide_index=True,
+    )
 
     location_options = ["All"] + LOCATION_OPTIONS
     selected_locations = []
@@ -1019,8 +1231,8 @@ def main() -> None:
 
     statuses = st.sidebar.multiselect(
         "Status Filter",
-        ["Match", "Surplus", "Missing"],
-        default=["Match", "Surplus", "Missing"],
+        ["Match", "Surplus", "Missing", "Transfer"],
+        default=["Match", "Surplus", "Missing", "Transfer"],
     )
 
     root_cause_filter = st.sidebar.selectbox(
@@ -1032,7 +1244,7 @@ def main() -> None:
     search_term = st.sidebar.text_input("Live Search (GTIN / Barcode / Item Name)")
 
     filtered = view_df[
-        view_df["Location/Disposition"].isin(location_filter_values)
+        view_df["Virtual Location"].isin(location_filter_values)
         & view_df["Status"].isin(statuses)
     ]
 
@@ -1057,15 +1269,21 @@ def main() -> None:
     if not discrepancy_df.empty:
         location_impact = (
             discrepancy_df.assign(Abs_Delta=discrepancy_df["Delta"].abs())
-            .groupby("Location/Disposition", as_index=False)["Abs_Delta"]
+            .groupby("Virtual Location", as_index=False)["Abs_Delta"]
             .sum()
             .sort_values("Abs_Delta", ascending=False)
         )
-        top_location = str(location_impact.iloc[0]["Location/Disposition"])
+        top_location = str(location_impact.iloc[0]["Virtual Location"])
         top_location_units = int(location_impact.iloc[0]["Abs_Delta"])
     else:
         top_location = "None"
         top_location_units = 0
+
+    # Keep compatibility with report export inputs.
+    total_nedap = total_scanned
+    total_d365 = total_expected
+    net_variance = int(view_df["Delta"].sum())
+    match_rate = (total_matched_items / unique_expected_items * 100) if unique_expected_items else 0.0
 
     st.subheader("Main Takeaways")
     t1, t2, t3 = st.columns(3)
@@ -1075,19 +1293,29 @@ def main() -> None:
 
     if not discrepancy_df.empty:
         st.caption("Top discrepancy lines for rapid remediation follow-up")
-        st.dataframe(discrepancy_df.head(10), width="stretch", hide_index=True)
+        _preview_cols = [
+            "GTIN/Barcode", "Item Description", "Variant (Color/Size)",
+            "Nedap Input Disposition", "D365 Expected Location", "Virtual Location", "Nedap Count", "D365 Count", "Delta",
+            "Discrepancy Source", "Suggested Retail Action",
+        ]
+        st.dataframe(
+            discrepancy_df[[c for c in _preview_cols if c in discrepancy_df.columns]].head(10),
+            width="stretch",
+            hide_index=True,
+        )
     else:
         st.success("No discrepancies in the current filtered scope. All lines are matched.")
 
     st.subheader("Core Data Reconciliation Table")
-    st.caption("Variant-level alignment by GTIN/Barcode with cross-disposition intelligence and suggested actions.")
+    st.caption("Variant-level alignment by GTIN/Barcode with cross-location variance intelligence and suggested actions.")
 
     display_df = filtered[
         [
             "GTIN/Barcode",
             "Item Description",
             "Variant (Color/Size)",
-            "Location/Disposition",
+            "Virtual Location",
+            "D365 Expected Location",
             "Nedap Count",
             "D365 Count",
             "Delta",
@@ -1105,7 +1333,7 @@ def main() -> None:
     st.markdown(
         " &nbsp; ".join(
             [
-                '<span class="status-chip" style="background:#f2e8ff;color:#5a2f82">Pending Journal / Inter-disposition Shift</span>',
+                '<span class="status-chip" style="background:#e6f4ff;color:#0f4c81">Net-Zero Cross-Location Variance</span>',
                 '<span class="status-chip" style="background:#e8eaff;color:#3730a3">Disposition Misalignment</span>',
                 '<span class="status-chip" style="background:#fff7e6;color:#8f6200">Physical Over-count</span>',
                 '<span class="status-chip" style="background:#fdeff0;color:#a1303b">Ledger Discrepancy</span>',
