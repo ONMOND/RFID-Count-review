@@ -31,5 +31,5 @@ dist/
 # Exported reports
 *.pdf
 
-# Optional local data files (uncomment if you do not want to version Excel samples)
-# *.xlsx
+# Local data / test sample files (Nedap counts and D365 journal exports)
+*.xlsx
