@@ -785,7 +785,7 @@ def build_styled_table(df: pd.DataFrame) -> Styler:
 
     count_fmt = {
         col: "{:.0f}"
-        for col in ("Nedap Count", "D365 On-hand", "D365 Counted", "D365 Count")
+        for col in ("Nedap Count", "Nedap Scanned", "D365 On-hand", "D365 Counted", "D365 Count")
         if col in df.columns
     }
     if "Delta" in df.columns:
@@ -1363,6 +1363,8 @@ def render_reconciliation_tab() -> None:
         .fillna(reconciled["Item Description_D365"])
         .fillna("")
     )
+    reconciled["Nedap Variant"] = reconciled["Variant (Color/Size)_Nedap"].fillna("")
+    reconciled["D365 Variant"] = reconciled["Variant (Color/Size)_D365"].fillna("")
     reconciled["Variant (Color/Size)"] = (
         reconciled["Variant (Color/Size)_Nedap"]
         .fillna(reconciled["Variant (Color/Size)_D365"])
@@ -1411,7 +1413,10 @@ def render_reconciliation_tab() -> None:
             "Item Description",
             "Gender",
             "Variant (Color/Size)",
+            "Nedap Variant",
+            "D365 Variant",
             "Nedap Size",
+            "Size Rollup",
             "Location/Disposition",
             "Nedap Input Disposition",
             "D365 Expected Location",
@@ -1428,6 +1433,12 @@ def render_reconciliation_tab() -> None:
     view_df["Virtual Location"] = view_df["D365 Expected Location"].fillna(view_df["Location/Disposition"])
     view_df["Nedap Input Disposition"] = view_df["Nedap Input Disposition"].fillna(view_df["Location/Disposition"])
     view_df["D365 Expected Location"] = view_df["D365 Expected Location"].fillna(view_df["Location/Disposition"])
+    incompatible_item = (
+        view_df["GTIN/Barcode"].astype(str).str.split(" :: ", n=1).str[0].isin(rollup_items)
+    )
+    view_df["Matching Level"] = "Variant level"
+    view_df.loc[incompatible_item & view_df["Size Rollup"], "Matching Level"] = "Item level (sizes differ)"
+    view_df.loc[incompatible_item & ~view_df["Size Rollup"], "Matching Level"] = "Size mismatch unresolved"
 
     view_df["Suggested Retail Action"] = view_df.apply(suggested_retail_action, axis=1)
 
@@ -1584,80 +1595,51 @@ def render_reconciliation_tab() -> None:
     t1.metric("Discrepancy Lines", f"{discrepancy_lines:,}", delta=f"{discrepancy_rate:.1f}% of lines")
     t2.metric("Top Impact Location", top_location, delta=f"{top_location_units:,} units")
 
-    if not discrepancy_df.empty:
-        st.caption("Top discrepancies to review first")
-        preview_cols = [
-            "GTIN/Barcode", "Item Description", "Gender", "Variant (Color/Size)",
-            "Nedap Count", "D365 Count", "D365 Counted", "Delta",
-            "Discrepancy Source", "Suggested Retail Action",
-        ]
-        st.dataframe(
-            discrepancy_df[[c for c in preview_cols if c in discrepancy_df.columns]].head(10).rename(
-                columns={"GTIN/Barcode": "Item number", "D365 Count": "D365 On-hand"}
-            ),
-            width="stretch",
-            hide_index=True,
-        )
-    else:
-        st.success("No discrepancies in the current filtered scope. All lines are matched.")
-
-    st.subheader("Ambiguous Size Items")
-    if size_anomaly_detail.empty:
-        st.success("No ambiguous sizes detected.")
-    else:
+    if not size_anomaly_detail.empty:
         reconciled_items = int(
             size_anomaly_detail.loc[size_anomaly_detail["Item also in D365"].eq("Yes"), "GTIN/Barcode"]
             .astype(str).str.split(" :: ", n=1).str[0].nunique()
         )
         if rollup_incompatible:
-            resolution = (
-                "These are reconciled at **item level** above (shown as `(all sizes)`). "
-                "Toggle off in the sidebar to see them per size."
+            st.info(
+                f"{reconciled_items:,} items use different size vocabularies in Nedap and D365. "
+                "They are combined at item level and identified in the Matching Level column."
             )
         else:
-            resolution = (
-                "Item-level reconciliation is **off**, so these show as size-level discrepancies. "
-                "Enable it in the sidebar to match them by item."
+            st.warning(
+                f"{reconciled_items:,} items have unresolved Nedap/D365 size differences. "
+                "Enable item-level reconciliation in the sidebar or review their Matching Level."
             )
-        st.caption(
-            "Nedap uses foot/kids size ranges (e.g. `W 8 - 10.5, M 7 - 9`, `12.5K-1K`) or `N/A`, while D365 uses "
-            "generic sizes (`XS/S/M/L`), so these can't match on `Size`. " + resolution
-        )
-        a1, a2, a3 = st.columns(3)
-        a1.metric("Ambiguous Lines", f"{len(size_anomaly_detail):,}")
-        a2.metric("Units Affected", f"{int(size_anomaly_detail['Nedap Count'].sum()):,}")
-        a3.metric("Items Folded", f"{reconciled_items:,}")
-        anomaly_cols = [
-            "GTIN/Barcode", "Item Description", "Gender", "Nedap Size",
-            "Size Anomaly", "Item also in D365", "Nedap Count",
-        ]
-        anomaly_view = size_anomaly_detail[anomaly_cols].sort_values(["Size Anomaly", "Item Description"])
-        anomaly_view = anomaly_view.rename(columns={"GTIN/Barcode": "Item number"})
-        st.dataframe(anomaly_view, width="stretch", hide_index=True)
-        st.download_button(
-            label="Download report (CSV)",
-            data=anomaly_view.to_csv(index=False).encode("utf-8"),
-            file_name=f"ambiguous_size_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
-            mime="text/csv",
-        )
 
-    st.subheader("Reconciliation Table")
-    st.caption("Item and variant reconciliation with suggested actions.")
+    st.subheader("Reconciled Items")
+    st.caption(
+        "Nedap and D365 values are aligned on each row. Use Status or Root cause in the sidebar to focus the table."
+    )
 
     display_df = filtered[
         [
             "GTIN/Barcode",
             "Item Description",
             "Gender",
-            "Variant (Color/Size)",
+            "Matching Level",
+            "Nedap Variant",
+            "D365 Variant",
             "Nedap Count",
             "D365 Count",
             "D365 Counted",
             "Delta",
+            "Status",
             "Discrepancy Source",
             "Suggested Retail Action",
         ]
-    ].rename(columns={"GTIN/Barcode": "Item number", "D365 Count": "D365 On-hand"})
+    ].rename(
+        columns={
+            "GTIN/Barcode": "Item number",
+            "Nedap Count": "Nedap Scanned",
+            "D365 Count": "D365 On-hand",
+        }
+    )
+    display_df["Item number"] = display_df["Item number"].astype(str).str.split(" :: ", n=1).str[0]
 
     st.dataframe(
         build_styled_table(display_df),
@@ -1698,13 +1680,7 @@ def render_reconciliation_tab() -> None:
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
     with e3:
-        discrepancy_export = discrepancy_df[
-            [
-                "GTIN/Barcode", "Item Description", "Gender", "Variant (Color/Size)",
-                "Nedap Count", "D365 Count", "D365 Counted", "Delta",
-                "Discrepancy Source", "Suggested Retail Action",
-            ]
-        ].rename(columns={"GTIN/Barcode": "Item number", "D365 Count": "D365 On-hand"})
+        discrepancy_export = display_df[display_df["Status"].ne("Match")]
         st.download_button(
             label="Discrepancies only (Excel)",
             data=to_excel_bytes(discrepancy_export, sheet_name="Discrepancies"),
