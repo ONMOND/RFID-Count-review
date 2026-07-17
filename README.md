@@ -10,7 +10,7 @@ A local Streamlit web app to reconcile inventory counts between one Nedap iD Clo
 - Includes a separate D365 comparison tab where you can upload 2 or more D365 `.xlsx` journal files
 - Compares D365 files by `Item number`, `Product name`, and `Size`
 - Reports per-file quantities for `On-hand` and `Counted` across all submitted files
-- Auto-detects D365 virtual location mapping from filename, with manual sidebar override
+- Detects D365 virtual locations from filenames or `Warehouse`/location columns, with manual sidebar override when every journal is identifiable. If any journal lacks a reliable location, counts reconcile across all locations and location tables and filters are hidden
 - Treats D365 `On-hand` as the expected inventory (reconciliation baseline), the Nedap file as the physical RFID scan, and D365 `Counted` as what D365 has recorded from the count. The variance (Delta) = Scanned − Expected. Summary shows **Expected (D365 On-hand)**, **Counted (D365)**, and **Scanned (Nedap)**
 - Aggregates counts and performs an outer-join reconciliation by Product ID and location bucket
 - When a D365 file has no Barcode/EAN/GTIN, matches on a composite variant key (`Item number` + `Size`, plus `Color` when both sources carry it) to preserve GTIN-level, size-aware granularity instead of collapsing every size of a style into one bucket
@@ -62,7 +62,7 @@ streamlit run inspect_data.py
 ## Usage Flow
 
 1. Use the `Nedap vs D365` tab to upload the Nedap file and up to 4 D365 files
-2. Confirm or override location mapping in the sidebar
+2. When locations are identifiable, confirm or override their mapping in the sidebar
 3. Review KPIs, takeaways, and reconciliation table
 4. Apply filters and search
 5. Export report outputs for validation and remediation follow-up

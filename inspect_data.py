@@ -127,8 +127,8 @@ def find_first_column(columns: Iterable[str], candidates: Iterable[str]) -> Opti
     return None
 
 
-def auto_detect_location(filename: str) -> str:
-    name = normalize_text(filename)
+def detect_location_label(value: str) -> Optional[str]:
+    name = normalize_text(value)
     rules = [
         (r"\bstore\b|sellable", "Store"),
         (r"\bvm\b|display", "VM"),
@@ -138,7 +138,35 @@ def auto_detect_location(filename: str) -> str:
     for pattern, location in rules:
         if re.search(pattern, name):
             return location
-    return "Store"
+    return None
+
+
+def auto_detect_location(filename: str) -> Optional[str]:
+    return detect_location_label(filename)
+
+
+def detect_d365_file_location(file_obj) -> Optional[str]:
+    filename_location = auto_detect_location(file_obj.name)
+    if filename_location:
+        return filename_location
+
+    try:
+        file_obj.seek(0)
+        df = pd.read_excel(file_obj)
+        df.columns = df.columns.astype(str).str.strip()
+        location_col = find_first_column(df.columns, [D365_WH, "warehouse", "inventory location", "location"])
+        if not location_col:
+            return None
+        detected = {
+            location
+            for location in df[location_col].dropna().map(detect_location_label)
+            if location is not None
+        }
+        return next(iter(detected)) if len(detected) == 1 else None
+    except Exception:
+        return None
+    finally:
+        file_obj.seek(0)
 
 
 def normalize_location(value: str) -> str:
@@ -259,6 +287,23 @@ def collapse_size_incompatible(df: pd.DataFrame, rollup_items: Set[str], count_c
     agg = {c: "sum" for c in count_cols}
     agg["Size Rollup"] = "max"
     agg.update({c: "first" for c in passthrough})
+    return working.groupby(["GTIN/Barcode", "Location/Disposition"], as_index=False).agg(agg)
+
+
+def collapse_to_overall_inventory(df: pd.DataFrame, count_cols) -> pd.DataFrame:
+    """Combine location rows when D365 does not provide reliable location identity."""
+    if isinstance(count_cols, str):
+        count_cols = [count_cols]
+    count_cols = list(count_cols)
+    working = df.copy()
+    working["Location/Disposition"] = "All"
+    passthrough = [
+        column
+        for column in working.columns
+        if column not in (["GTIN/Barcode", "Location/Disposition"] + count_cols)
+    ]
+    agg = {column: "sum" for column in count_cols}
+    agg.update({column: "first" for column in passthrough})
     return working.groupby(["GTIN/Barcode", "Location/Disposition"], as_index=False).agg(agg)
 
 
@@ -975,13 +1020,20 @@ def to_pdf_bytes(
 
     story.append(Spacer(1, 4))
     story.append(Paragraph("Applied Filters", styles["h2"]))
-    filter_table = Table(
+    filter_rows = []
+    if location_filter_values:
+        filter_rows.append(
+            [Paragraph("<b>Locations</b>", styles["table_cell"]), Paragraph(", ".join(location_filter_values), styles["table_cell"])]
+        )
+    filter_rows.extend(
         [
-            [Paragraph("<b>Locations</b>", styles["table_cell"]), Paragraph(", ".join(location_filter_values), styles["table_cell"])],
             [Paragraph("<b>Statuses</b>", styles["table_cell"]), Paragraph(", ".join(statuses), styles["table_cell"])],
             [Paragraph("<b>Root Cause</b>", styles["table_cell"]), Paragraph(root_cause_filter, styles["table_cell"])],
             [Paragraph("<b>Search Term</b>", styles["table_cell"]), Paragraph(search_term if search_term else "(none)", styles["table_cell"])],
-        ],
+        ]
+    )
+    filter_table = Table(
+        filter_rows,
         colWidths=[28 * mm, 160 * mm],
     )
     filter_table.setStyle(
@@ -1229,20 +1281,32 @@ def render_reconciliation_tab() -> None:
         st.info("Upload a Nedap file and at least one D365 file to begin.")
         return
 
-    st.sidebar.header("Mapping & Filters")
+    detected_file_locations = {
+        file_obj.name: detect_d365_file_location(file_obj) for file_obj in d365_files
+    }
+    locations_identifiable = all(detected_file_locations.values())
+
+    st.sidebar.header("Mapping & Filters" if locations_identifiable else "Filters")
 
     file_location_map: Dict[str, str] = {}
-    for idx, file_obj in enumerate(d365_files):
-        auto_location = auto_detect_location(file_obj.name)
-        default_idx = LOCATION_OPTIONS.index(auto_location)
-        selected_location = st.sidebar.selectbox(
-            f"{file_obj.name}",
-            LOCATION_OPTIONS,
-            index=default_idx,
-            key=f"map_{idx}",
-            help="Auto-detected by filename; override if needed.",
+    if locations_identifiable:
+        for idx, file_obj in enumerate(d365_files):
+            detected_location = detected_file_locations[file_obj.name]
+            default_idx = LOCATION_OPTIONS.index(detected_location)
+            selected_location = st.sidebar.selectbox(
+                f"{file_obj.name}",
+                LOCATION_OPTIONS,
+                index=default_idx,
+                key=f"map_{idx}_{normalize_key(file_obj.name)}_{detected_location}",
+                help="Detected from the D365 filename or Warehouse/location column; override if needed.",
+            )
+            file_location_map[file_obj.name] = selected_location
+    else:
+        file_location_map = {file_obj.name: "All" for file_obj in d365_files}
+        st.sidebar.info(
+            "Location analysis is unavailable because one or more D365 journals do not identify a location. "
+            "Counts are reconciled across all locations."
         )
-        file_location_map[file_obj.name] = selected_location
 
     rollup_incompatible = st.sidebar.checkbox(
         "Reconcile size-incompatible items at item level",
@@ -1305,6 +1369,9 @@ def render_reconciliation_tab() -> None:
     except ValueError as exc:
         st.error(str(exc))
         return
+
+    if not locations_identifiable:
+        nedap_agg = collapse_to_overall_inventory(nedap_agg, ["Nedap Count"])
 
     d365_master = pd.concat(d365_aggregates, ignore_index=True)
     d365_agg = (
@@ -1514,25 +1581,28 @@ def render_reconciliation_tab() -> None:
         breakdown["Virtual Location"] = pd.Categorical(breakdown["Virtual Location"], categories=LOCATION_OPTIONS, ordered=True)
         breakdown = breakdown.sort_values("Virtual Location")
 
-    st.caption("Variance by location")
-    st.dataframe(
-        breakdown[["Virtual Location", "Matched Qty", "Overage Qty", "Underage Qty", "Net Variance"]],
-        width="stretch",
-        hide_index=True,
-    )
+    if locations_identifiable:
+        st.caption("Variance by location")
+        st.dataframe(
+            breakdown[["Virtual Location", "Matched Qty", "Overage Qty", "Underage Qty", "Net Variance"]],
+            width="stretch",
+            hide_index=True,
+        )
 
-    location_options = ["All"] + LOCATION_OPTIONS
-    selected_locations = []
-    st.sidebar.subheader("Locations")
-    for loc in location_options:
-        checked = st.sidebar.checkbox(loc, value=(loc == "All"))
-        if checked:
-            selected_locations.append(loc)
+        location_options = ["All"] + LOCATION_OPTIONS
+        selected_locations = []
+        st.sidebar.subheader("Locations")
+        for loc in location_options:
+            checked = st.sidebar.checkbox(loc, value=(loc == "All"))
+            if checked:
+                selected_locations.append(loc)
 
-    if "All" in selected_locations or not selected_locations:
-        location_filter_values = LOCATION_OPTIONS
+        if "All" in selected_locations or not selected_locations:
+            location_filter_values = LOCATION_OPTIONS
+        else:
+            location_filter_values = selected_locations
     else:
-        location_filter_values = selected_locations
+        location_filter_values = ["All"]
 
     statuses = st.sidebar.multiselect(
         "Status",
@@ -1540,11 +1610,10 @@ def render_reconciliation_tab() -> None:
         default=["Match", "Surplus", "Missing"],
     )
 
-    root_cause_filter = st.sidebar.selectbox(
-        "Root cause",
-        [ROOT_CAUSE_ALL, ROOT_CAUSE_PENDING, ROOT_CAUSE_MISALIGNMENT, ROOT_CAUSE_DEFICIT, ROOT_CAUSE_SURPLUS],
-        index=0,
-    )
+    root_cause_options = [ROOT_CAUSE_ALL, ROOT_CAUSE_DEFICIT, ROOT_CAUSE_SURPLUS]
+    if locations_identifiable:
+        root_cause_options[1:1] = [ROOT_CAUSE_PENDING, ROOT_CAUSE_MISALIGNMENT]
+    root_cause_filter = st.sidebar.selectbox("Root cause", root_cause_options, index=0)
 
     search_term = st.sidebar.text_input("Search item number or description")
 
@@ -1593,13 +1662,19 @@ def render_reconciliation_tab() -> None:
     st.caption("Updates with the sidebar filters.")
     t1, t2 = st.columns(2)
     t1.metric("Discrepancy Lines", f"{discrepancy_lines:,}", delta=f"{discrepancy_rate:.1f}% of lines")
-    t2.metric("Top Impact Location", top_location, delta=f"{top_location_units:,} units")
+    if locations_identifiable:
+        t2.metric("Top Impact Location", top_location, delta=f"{top_location_units:,} units")
+    else:
+        t2.metric("Filtered Units to Investigate", f"{units_to_investigate:,}")
 
-    if not size_anomaly_detail.empty:
-        reconciled_items = int(
+    reconciled_items = (
+        int(
             size_anomaly_detail.loc[size_anomaly_detail["Item also in D365"].eq("Yes"), "GTIN/Barcode"]
             .astype(str).str.split(" :: ", n=1).str[0].nunique()
         )
+        if not size_anomaly_detail.empty else 0
+    )
+    if reconciled_items:
         if rollup_incompatible:
             st.info(
                 f"{reconciled_items:,} items use different size vocabularies in Nedap and D365. "
@@ -1647,18 +1722,22 @@ def render_reconciliation_tab() -> None:
         hide_index=True,
     )
 
-    st.markdown(
-        " &nbsp; ".join(
+    discrepancy_legend = []
+    if locations_identifiable:
+        discrepancy_legend.extend(
             [
                 '<span class="status-chip" style="background:#e6f4ff;color:#0f4c81">Net-Zero Cross-Location Variance</span>',
                 '<span class="status-chip" style="background:#e8eaff;color:#3730a3">Disposition Misalignment</span>',
-                '<span class="status-chip" style="background:#fff7e6;color:#8f6200">Nedap Over-count</span>',
-                '<span class="status-chip" style="background:#fdeff0;color:#a1303b">Ledger Discrepancy</span>',
-                '<span class="status-chip" style="background:#eef8ef;color:#2e7d32">Balanced Match</span>',
             ]
-        ),
-        unsafe_allow_html=True,
+        )
+    discrepancy_legend.extend(
+        [
+            '<span class="status-chip" style="background:#fff7e6;color:#8f6200">Nedap Over-count</span>',
+            '<span class="status-chip" style="background:#fdeff0;color:#a1303b">Ledger Discrepancy</span>',
+            '<span class="status-chip" style="background:#eef8ef;color:#2e7d32">Balanced Match</span>',
+        ]
     )
+    st.markdown(" &nbsp; ".join(discrepancy_legend), unsafe_allow_html=True)
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     st.subheader("Export")
@@ -1695,7 +1774,7 @@ def render_reconciliation_tab() -> None:
                 discrepancy_df=discrepancy_df,
                 nedap_file_name=nedap_file.name,
                 d365_file_names=[f.name for f in d365_files],
-                location_filter_values=location_filter_values,
+                location_filter_values=(location_filter_values if locations_identifiable else []),
                 statuses=statuses,
                 root_cause_filter=root_cause_filter,
                 search_term=search_term,
@@ -1715,9 +1794,15 @@ def render_reconciliation_tab() -> None:
                     ("Match Rate %", f"{match_rate:.1f}%"),
                     ("Discrepancy Lines", f"{discrepancy_lines:,} ({discrepancy_rate:.1f}% of filtered scope)"),
                     ("Units to Investigate", f"{units_to_investigate:,}"),
-                    ("Highest Impact Location", f"{top_location} ({top_location_units:,} units)"),
+                    *(
+                        [("Highest Impact Location", f"{top_location} ({top_location_units:,} units)")]
+                        if locations_identifiable else []
+                    ),
                 ],
-                location_breakdown=breakdown[["Virtual Location", "Matched Qty", "Overage Qty", "Underage Qty", "Net Variance"]],
+                location_breakdown=(
+                    breakdown[["Virtual Location", "Matched Qty", "Overage Qty", "Underage Qty", "Net Variance"]]
+                    if locations_identifiable else pd.DataFrame()
+                ),
             ),
             file_name=f"inventory_reconciliation_report_{timestamp}.pdf",
             mime="application/pdf",
