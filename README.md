@@ -18,7 +18,7 @@ A local Streamlit web app to reconcile inventory counts between one Nedap iD Clo
   - `Match` when delta is 0
   - `Surplus` when delta is positive
   - `Missing` when delta is negative
-- Provides dashboard KPIs, filters, searchable table, and discrepancy highlighting
+- Provides a concise executive summary, filters, searchable tables, and discrepancy highlighting
 - Detects items whose Nedap `Size` uses a different vocabulary than D365 (gender-prefixed foot ranges, kids ranges, dual-gender ranges, or `N/A`) and, by default, reconciles those items at **item level** (all sizes combined) so they no longer produce false size-level discrepancies; a sidebar toggle switches this off. Affected items are listed in a separate "Ambiguous / Non-Standard Size Items" table
 - Exports filtered outputs as CSV, Excel, discrepancy-only Excel, and PDF report
 

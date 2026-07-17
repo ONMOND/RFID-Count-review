@@ -38,7 +38,7 @@ DISPOSITION_TO_LOCATION = {
 SOURCE_PENDING_JOURNAL = "Net-Zero Cross-Location Variance"
 SOURCE_SYMMETRICAL_TRANSFER = "Inter-Location Displacement (Symmetrical Transfer)"
 SOURCE_MISALIGNMENT = "Disposition Misalignment"
-SOURCE_OVERCOUNT = "Nedap Physical Over-count"
+SOURCE_OVERCOUNT = "Nedap Over-count"
 SOURCE_LEDGER_DEFICIT = "D365 Ledger Discrepancy"
 SOURCE_MATCH = "Balanced Match"
 
@@ -834,12 +834,12 @@ def _table_from_dataframe(df: pd.DataFrame, columns: Iterable[str], max_rows: in
     # column set exceeds printable width to avoid right-edge clipping.
     col_widths_map = {
         "GTIN/Barcode": 26 * mm,
+        "Item number": 26 * mm,
         "Item Description": 36 * mm,
         "Gender": 16 * mm,
         "Variant (Color/Size)": 22 * mm,
         "Virtual Location": 20 * mm,
         "Nedap Input Disposition": 24 * mm,
-        "D365 Expected Location": 24 * mm,
         "Location/Disposition": 18 * mm,
         "Nedap Count": 15 * mm,
         "D365 Count": 15 * mm,
@@ -1032,16 +1032,17 @@ def to_pdf_bytes(
     ].copy()
     discrepancy_pdf["Abs Delta"] = discrepancy_pdf["Delta"].abs()
     discrepancy_pdf = discrepancy_pdf.sort_values("Abs Delta", ascending=False)
-    discrepancy_pdf = discrepancy_pdf.rename(columns={"D365 Count": "D365 On-hand"})
+    discrepancy_pdf = discrepancy_pdf.rename(
+        columns={"GTIN/Barcode": "Item number", "D365 Count": "D365 On-hand"}
+    )
     story.append(
         _table_from_dataframe(
             discrepancy_pdf,
             columns=[
-                "GTIN/Barcode",
+                "Item number",
                 "Item Description",
                 "Gender",
                 "Variant (Color/Size)",
-                "D365 Expected Location",
                 "Nedap Count",
                 "D365 On-hand",
                 "D365 Counted",
@@ -1056,13 +1057,13 @@ def to_pdf_bytes(
 
     story.append(Spacer(1, 6))
     story.append(Paragraph("Operational Actions (Top 20)", styles["h2"]))
+    actions_pdf = discrepancy_df.rename(columns={"GTIN/Barcode": "Item number"})
     story.append(
         _table_from_dataframe(
-            discrepancy_df,
+            actions_pdf,
             columns=[
-                "GTIN/Barcode",
+                "Item number",
                 "Gender",
-                "D365 Expected Location",
                 "Discrepancy Source",
                 "Suggested Retail Action",
             ],
@@ -1475,24 +1476,18 @@ def render_reconciliation_tab() -> None:
         "D365 On-hand = expected (baseline) · Nedap = physical scan · D365 Counted = D365's recorded count · "
         "Variance = Scanned − Expected."
     )
-    s1, s2, s3, s4, s5 = st.columns(5)
+    s1, s2, s3 = st.columns(3)
     s1.metric("Expected (D365 On-hand)", f"{total_expected:,}")
     s2.metric("Counted (D365)", f"{total_counted:,}")
     s3.metric("Scanned (Nedap)", f"{total_scanned:,}")
-    s4.metric("Unique Items (Expected)", f"{unique_expected_items:,}")
-    s5.metric("Unique Items (Scanned)", f"{unique_scanned_items:,}")
 
-    s5, s6, s7, s8 = st.columns(4)
-    s5.metric("Matched Items", f"{total_matched_items:,}", delta=pct_items(total_matched_items))
-    s6.metric("Matched Qty", f"{total_matched_quantity:,}", delta=pct_qty(total_matched_quantity))
-    s7.metric("Mismatched Items", f"{total_mismatched_items:,}", delta=pct_items(total_mismatched_items))
-    s8.metric("Mismatched Qty", f"{total_mismatched_quantity:,}", delta=pct_qty(total_mismatched_quantity))
-
-    s9, s10, s11, s12 = st.columns(4)
-    s9.metric("Overage (Surplus)", f"{total_overages:,}", delta=pct_qty(total_overages))
-    s10.metric("Underage (Deficit)", f"{total_underages:,}", delta=pct_qty(total_underages))
-    s11.metric("Net Variance", f"{int(view_df['Delta'].sum()):+,}")
-    s12.metric("Match Rate", f"{(total_matched_items / unique_expected_items * 100 if unique_expected_items else 0):.1f}%")
+    st.caption("Reconciliation outcome")
+    s4, s5 = st.columns(2)
+    s4.metric("Net Variance", f"{int(view_df['Delta'].sum()):+,}")
+    s5.metric("Match Rate", f"{(total_matched_items / unique_expected_items * 100 if unique_expected_items else 0):.1f}%")
+    s6, s7 = st.columns(2)
+    s6.metric("Items to Investigate", f"{total_mismatched_items:,}", delta=pct_items(total_mismatched_items))
+    s7.metric("Units to Investigate", f"{total_mismatched_quantity:,}", delta=pct_qty(total_mismatched_quantity))
 
     breakdown = (
         view_df.assign(
@@ -1540,7 +1535,7 @@ def render_reconciliation_tab() -> None:
         index=0,
     )
 
-    search_term = st.sidebar.text_input("Search (GTIN, barcode, or item)")
+    search_term = st.sidebar.text_input("Search item number or description")
 
     filtered = view_df[
         view_df["Virtual Location"].isin(location_filter_values)
@@ -1583,21 +1578,23 @@ def render_reconciliation_tab() -> None:
     net_variance = int(view_df["Delta"].sum())
     match_rate = (total_matched_items / unique_expected_items * 100) if unique_expected_items else 0.0
 
-    st.subheader("Takeaways")
-    t1, t2, t3 = st.columns(3)
+    st.subheader("Filtered View Highlights")
+    st.caption("Updates with the sidebar filters.")
+    t1, t2 = st.columns(2)
     t1.metric("Discrepancy Lines", f"{discrepancy_lines:,}", delta=f"{discrepancy_rate:.1f}% of lines")
-    t2.metric("Units to Investigate", f"{units_to_investigate:,}")
-    t3.metric("Top Impact Location", top_location, delta=f"{top_location_units:,} units")
+    t2.metric("Top Impact Location", top_location, delta=f"{top_location_units:,} units")
 
     if not discrepancy_df.empty:
         st.caption("Top discrepancies to review first")
         preview_cols = [
             "GTIN/Barcode", "Item Description", "Gender", "Variant (Color/Size)",
-            "D365 Expected Location", "Nedap Count", "D365 Count", "D365 Counted", "Delta",
+            "Nedap Count", "D365 Count", "D365 Counted", "Delta",
             "Discrepancy Source", "Suggested Retail Action",
         ]
         st.dataframe(
-            discrepancy_df[[c for c in preview_cols if c in discrepancy_df.columns]].head(10).rename(columns={"D365 Count": "D365 On-hand"}),
+            discrepancy_df[[c for c in preview_cols if c in discrepancy_df.columns]].head(10).rename(
+                columns={"GTIN/Barcode": "Item number", "D365 Count": "D365 On-hand"}
+            ),
             width="stretch",
             hide_index=True,
         )
@@ -1635,6 +1632,7 @@ def render_reconciliation_tab() -> None:
             "Size Anomaly", "Item also in D365", "Nedap Count",
         ]
         anomaly_view = size_anomaly_detail[anomaly_cols].sort_values(["Size Anomaly", "Item Description"])
+        anomaly_view = anomaly_view.rename(columns={"GTIN/Barcode": "Item number"})
         st.dataframe(anomaly_view, width="stretch", hide_index=True)
         st.download_button(
             label="Download report (CSV)",
@@ -1644,7 +1642,7 @@ def render_reconciliation_tab() -> None:
         )
 
     st.subheader("Reconciliation Table")
-    st.caption("Variant-level reconciliation by GTIN/Barcode with suggested actions.")
+    st.caption("Item and variant reconciliation with suggested actions.")
 
     display_df = filtered[
         [
@@ -1652,7 +1650,6 @@ def render_reconciliation_tab() -> None:
             "Item Description",
             "Gender",
             "Variant (Color/Size)",
-            "D365 Expected Location",
             "Nedap Count",
             "D365 Count",
             "D365 Counted",
@@ -1660,7 +1657,7 @@ def render_reconciliation_tab() -> None:
             "Discrepancy Source",
             "Suggested Retail Action",
         ]
-    ].rename(columns={"D365 Count": "D365 On-hand"})
+    ].rename(columns={"GTIN/Barcode": "Item number", "D365 Count": "D365 On-hand"})
 
     st.dataframe(
         build_styled_table(display_df),
@@ -1673,7 +1670,7 @@ def render_reconciliation_tab() -> None:
             [
                 '<span class="status-chip" style="background:#e6f4ff;color:#0f4c81">Net-Zero Cross-Location Variance</span>',
                 '<span class="status-chip" style="background:#e8eaff;color:#3730a3">Disposition Misalignment</span>',
-                '<span class="status-chip" style="background:#fff7e6;color:#8f6200">Physical Over-count</span>',
+                '<span class="status-chip" style="background:#fff7e6;color:#8f6200">Nedap Over-count</span>',
                 '<span class="status-chip" style="background:#fdeff0;color:#a1303b">Ledger Discrepancy</span>',
                 '<span class="status-chip" style="background:#eef8ef;color:#2e7d32">Balanced Match</span>',
             ]
@@ -1701,9 +1698,16 @@ def render_reconciliation_tab() -> None:
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
     with e3:
+        discrepancy_export = discrepancy_df[
+            [
+                "GTIN/Barcode", "Item Description", "Gender", "Variant (Color/Size)",
+                "Nedap Count", "D365 Count", "D365 Counted", "Delta",
+                "Discrepancy Source", "Suggested Retail Action",
+            ]
+        ].rename(columns={"GTIN/Barcode": "Item number", "D365 Count": "D365 On-hand"})
         st.download_button(
             label="Discrepancies only (Excel)",
-            data=to_excel_bytes(discrepancy_df, sheet_name="Discrepancies"),
+            data=to_excel_bytes(discrepancy_export, sheet_name="Discrepancies"),
             file_name=f"inventory_discrepancies_only_{timestamp}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
