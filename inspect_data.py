@@ -210,6 +210,58 @@ def normalize_size(value) -> str:
     return DEFAULT_CUP_SUFFIX.sub("", text).strip()
 
 
+def classify_size_anomaly(size) -> str:
+    """Flag Nedap sizes that use a different vocabulary than D365 and may not match.
+
+    Nedap records gender-prefixed foot-size ranges (e.g. "W 8 - 10.5, M 7 - 9"),
+    kids ranges (e.g. "12.5K-1K"), plain numeric ranges (e.g. "1.5-3"), or N/A for
+    one-size accessories, whereas D365 uses generic sizes (XS/S/M/L or a single
+    value). Returns a short anomaly label, or "" for a standard/unambiguous size.
+    """
+    text = str(size or "").strip()
+    if text == "" or text.lower() in ("nan", "n/a", "na", "none"):
+        return "No size / N/A"
+    upper = text.upper()
+    has_w = re.search(r"\bW\s*\d", upper) is not None
+    has_m = re.search(r"\bM\s*\d", upper) is not None
+    if "," in text and (has_w or has_m):
+        return "Dual-gender range"
+    if has_w or has_m:
+        return "Gender-prefixed range"
+    if re.search(r"\d\s*K\b", upper) or re.search(r"K\s*-\s*\d", upper):
+        return "Kids range"
+    if re.search(r"\d\s*-\s*\d", text):
+        return "Numeric range"
+    return ""
+
+
+def collapse_size_incompatible(df: pd.DataFrame, rollup_items: Set[str], count_cols) -> pd.DataFrame:
+    """Roll size-incompatible items up to item level so their variants reconcile.
+
+    For items whose sizes use different vocabularies across Nedap and D365 (socks,
+    kids, one-size accessories), the size portion of the key is dropped and all
+    sizes are summed per item number, avoiding false size-level orphans. Other rows
+    pass through unchanged. Adds a boolean "Size Rollup" marker.
+    """
+    if isinstance(count_cols, str):
+        count_cols = [count_cols]
+    count_cols = list(count_cols)
+    working = df.copy()
+    item = working["GTIN/Barcode"].astype(str).str.split(" :: ", n=1).str[0]
+    is_rollup = item.isin(rollup_items)
+    working["Size Rollup"] = is_rollup.values
+    if is_rollup.any():
+        working.loc[is_rollup, "GTIN/Barcode"] = item[is_rollup].values
+    passthrough = [
+        c for c in working.columns
+        if c not in (["GTIN/Barcode", "Location/Disposition", "Size Rollup"] + count_cols)
+    ]
+    agg = {c: "sum" for c in count_cols}
+    agg["Size Rollup"] = "max"
+    agg.update({c: "first" for c in passthrough})
+    return working.groupby(["GTIN/Barcode", "Location/Disposition"], as_index=False).agg(agg)
+
+
 def build_item_variant_key(item, size="", color="") -> str:
     """Approximate a GTIN-level variant key when no barcode/GTIN is available.
 
@@ -340,6 +392,7 @@ def load_nedap_file(file_obj, key_mode: str = "variant", variant_components: Opt
             "Nedap Input Disposition": nedap_input_disposition,
             "Item Description": item_description,
             "Gender": gender_series,
+            "Nedap Size": (df[size_col].astype(str).str.strip() if size_col else ""),
             "Variant (Color/Size)": (
                 df.apply(
                     lambda row: build_variant_label(
@@ -368,6 +421,7 @@ def load_nedap_file(file_obj, key_mode: str = "variant", variant_components: Opt
                 "Nedap Input Disposition": "first",
                 "Item Description": "first",
                 "Gender": "first",
+                "Nedap Size": "first",
                 "Variant (Color/Size)": "first",
             }
         )
@@ -410,8 +464,20 @@ def load_d365_file(file_obj, mapped_location: str, variant_components: Optional[
         else find_first_column(df.columns, ["item number", "item", "sku", "product id", "code"])
     )
 
-    # --- Quantity column: strict priority, never partial-substring match ---
-    qty_col = _resolve_d365_qty_col(df.columns)
+    # --- Quantity columns: On-hand is the expected baseline; Counted is what D365
+    # recorded from the physical (RFID) count. Reconciliation compares the Nedap
+    # scan against On-hand (expected) and surfaces Counted separately.
+    on_hand_col = (
+        D365_EXPECTED if D365_EXPECTED in df.columns
+        else find_first_column(df.columns, ["on-hand", "on hand", "onhand"])
+    )
+    counted_col = (
+        D365_COUNTED if D365_COUNTED in df.columns
+        else find_first_column(df.columns, ["counted"])
+    )
+    # Expected baseline: prefer On-hand, else fall back to any available quantity column.
+    expected_col = on_hand_col or _resolve_d365_qty_col(df.columns)
+    qty_col = expected_col
 
     # --- Descriptor columns: exact-first, then fuzzy ---
     desc_col = (
@@ -458,7 +524,11 @@ def load_d365_file(file_obj, mapped_location: str, variant_components: Optional[
     working = pd.DataFrame(
         {
             "GTIN/Barcode": variant_key_series,
-            "D365 Count": pd.to_numeric(df[qty_col], errors="coerce").fillna(0),
+            "D365 Count": pd.to_numeric(df[expected_col], errors="coerce").fillna(0),
+            "D365 Counted": (
+                pd.to_numeric(df[counted_col], errors="coerce").fillna(0)
+                if counted_col else pd.to_numeric(df[expected_col], errors="coerce").fillna(0)
+            ),
             "D365 Expected Location": mapped_location,
             "Item Description": (df[desc_col].astype(str).str.strip() if desc_col else ""),
             "Gender": gender_series,
@@ -482,6 +552,7 @@ def load_d365_file(file_obj, mapped_location: str, variant_components: Optional[
         .agg(
             {
                 "D365 Count": "sum",
+                "D365 Counted": "sum",
                 "D365 Expected Location": "first",
                 "Item Description": "first",
                 "Gender": "first",
@@ -712,9 +783,16 @@ def build_styled_table(df: pd.DataFrame) -> Styler:
             return ["background-color: #fdeff0; color: #a1303b;"] * len(row)
         return ["background-color: #eef8ef; color: #2e7d32;"] * len(row)
 
+    count_fmt = {
+        col: "{:.0f}"
+        for col in ("Nedap Count", "D365 On-hand", "D365 Counted", "D365 Count")
+        if col in df.columns
+    }
+    if "Delta" in df.columns:
+        count_fmt["Delta"] = format_delta
     return (
         df.style.apply(row_style, axis=1)
-        .format({"Nedap Count": "{:.0f}", "D365 Count": "{:.0f}", "Delta": format_delta})
+        .format(count_fmt)
         .hide(axis="index")
     )
 
@@ -729,7 +807,7 @@ def to_excel_bytes(df: pd.DataFrame, sheet_name: str = "Reconciliation") -> byte
 def _format_pdf_value(column: str, value) -> str:
     if pd.isna(value):
         return ""
-    if column in {"Nedap Count", "D365 Count", "Abs Delta"}:
+    if column in {"Nedap Count", "D365 Count", "D365 On-hand", "D365 Counted", "Abs Delta"}:
         return f"{int(value):,}"
     if column == "Delta":
         v = int(value)
@@ -765,6 +843,8 @@ def _table_from_dataframe(df: pd.DataFrame, columns: Iterable[str], max_rows: in
         "Location/Disposition": 18 * mm,
         "Nedap Count": 15 * mm,
         "D365 Count": 15 * mm,
+        "D365 On-hand": 16 * mm,
+        "D365 Counted": 16 * mm,
         "Delta": 13 * mm,
         "Abs Delta": 13 * mm,
         "Discrepancy Source": 32 * mm,
@@ -952,6 +1032,7 @@ def to_pdf_bytes(
     ].copy()
     discrepancy_pdf["Abs Delta"] = discrepancy_pdf["Delta"].abs()
     discrepancy_pdf = discrepancy_pdf.sort_values("Abs Delta", ascending=False)
+    discrepancy_pdf = discrepancy_pdf.rename(columns={"D365 Count": "D365 On-hand"})
     story.append(
         _table_from_dataframe(
             discrepancy_pdf,
@@ -962,7 +1043,8 @@ def to_pdf_bytes(
                 "Variant (Color/Size)",
                 "D365 Expected Location",
                 "Nedap Count",
-                "D365 Count",
+                "D365 On-hand",
+                "D365 Counted",
                 "Delta",
                 "Abs Delta",
                 "Discrepancy Source",
@@ -1124,7 +1206,7 @@ def render_reconciliation_tab() -> None:
     c1, c2 = st.columns([1, 1.4])
     with c1:
         nedap_file = st.file_uploader(
-            "Upload Nedap iD Cloud Count File",
+            "Nedap count file (.xlsx or .csv)",
             type=["xlsx", "csv"],
             accept_multiple_files=False,
             key="nedap_upload",
@@ -1132,18 +1214,18 @@ def render_reconciliation_tab() -> None:
 
     with c2:
         d365_files = st.file_uploader(
-            "Upload D365 Inventory Journal Files (Max 4: Store, VM, NSL, DAM)",
+            "D365 journal files (max 4: Store, VM, NSL, DAM)",
             type=["xlsx"],
             accept_multiple_files=True,
             key="d365_upload",
         )
 
     if len(d365_files) > 4:
-        st.warning("You uploaded more than 4 D365 files. Only the first 4 files will be used.")
+        st.warning("More than 4 D365 files uploaded; using the first 4.")
         d365_files = d365_files[:4]
 
     if not nedap_file or not d365_files:
-        st.info("Please upload your Nedap and D365 files to begin...")
+        st.info("Upload a Nedap file and at least one D365 file to begin.")
         return
 
     st.sidebar.header("Mapping & Filters")
@@ -1161,6 +1243,14 @@ def render_reconciliation_tab() -> None:
         )
         file_location_map[file_obj.name] = selected_location
 
+    rollup_incompatible = st.sidebar.checkbox(
+        "Reconcile size-incompatible items at item level",
+        value=True,
+        help=(
+            "Socks, kids, and one-size accessories often use different size labels in Nedap vs D365. "
+            "When on, these items match by item number (all sizes combined) to avoid false discrepancies."
+        ),
+    )
     # Negotiate the match key before loading. A D365 export without a barcode/GTIN
     # falls back to the item number, but matching on the item number alone collapses
     # every size of a style into one bucket. We rebuild a GTIN-equivalent key from
@@ -1221,12 +1311,37 @@ def render_reconciliation_tab() -> None:
         .agg(
             {
                 "D365 Count": "sum",
+                "D365 Counted": "sum",
                 "Item Description": "first",
                 "Gender": "first",
                 "Variant (Color/Size)": "first",
             }
         )
     )
+
+    # --- Size-incompatibility handling ---------------------------------------
+    # Flag Nedap sizes that use a different vocabulary than D365 (socks, kids,
+    # one-size accessories). Snapshot the per-size detail for the diagnostic report,
+    # then optionally roll those items up to item level so they reconcile.
+    nedap_agg["Size Anomaly"] = nedap_agg["Nedap Size"].map(classify_size_anomaly)
+    rollup_items = set(
+        nedap_agg.loc[nedap_agg["Size Anomaly"].ne(""), "GTIN/Barcode"]
+        .astype(str).str.split(" :: ", n=1).str[0]
+    )
+    d365_item_set = set(d365_agg["GTIN/Barcode"].astype(str).str.split(" :: ", n=1).str[0])
+    size_anomaly_detail = nedap_agg[nedap_agg["Size Anomaly"].ne("")].copy()
+    size_anomaly_detail["Item also in D365"] = (
+        size_anomaly_detail["GTIN/Barcode"].astype(str).str.split(" :: ", n=1).str[0]
+        .isin(d365_item_set).map({True: "Yes", False: "No"})
+    )
+    nedap_agg = nedap_agg.drop(columns=["Size Anomaly"])
+
+    if rollup_incompatible and rollup_items:
+        nedap_agg = collapse_size_incompatible(nedap_agg, rollup_items, ["Nedap Count"])
+        d365_agg = collapse_size_incompatible(d365_agg, rollup_items, ["D365 Count", "D365 Counted"])
+    else:
+        nedap_agg["Size Rollup"] = False
+        d365_agg["Size Rollup"] = False
 
     reconciled = pd.merge(
         nedap_agg,
@@ -1238,6 +1353,10 @@ def render_reconciliation_tab() -> None:
 
     reconciled["Nedap Count"] = reconciled["Nedap Count"].fillna(0)
     reconciled["D365 Count"] = reconciled["D365 Count"].fillna(0)
+    if "D365 Counted" in reconciled.columns:
+        reconciled["D365 Counted"] = reconciled["D365 Counted"].fillna(0)
+    else:
+        reconciled["D365 Counted"] = 0
     reconciled["Item Description"] = (
         reconciled["Item Description_Nedap"]
         .fillna(reconciled["Item Description_D365"])
@@ -1253,6 +1372,21 @@ def render_reconciliation_tab() -> None:
         .fillna(reconciled["Gender_D365"])
         .fillna("")
     )
+    if "Nedap Size" not in reconciled.columns:
+        reconciled["Nedap Size"] = ""
+    else:
+        reconciled["Nedap Size"] = reconciled["Nedap Size"].fillna("")
+    if "Size Rollup_Nedap" in reconciled.columns:
+        reconciled["Size Rollup"] = (
+            reconciled["Size Rollup_Nedap"]
+            .fillna(reconciled["Size Rollup_D365"])
+            .fillna(False)
+            .astype(bool)
+        )
+    else:
+        reconciled["Size Rollup"] = False
+    reconciled.loc[reconciled["Size Rollup"], "Variant (Color/Size)"] = "(all sizes)"
+    reconciled.loc[reconciled["Size Rollup"], "Nedap Size"] = "(multiple sizes)"
     reconciled["Location/Disposition"] = reconciled["Location/Disposition"].fillna("Store")
 
     if "Nedap Input Disposition" not in reconciled.columns:
@@ -1276,11 +1410,13 @@ def render_reconciliation_tab() -> None:
             "Item Description",
             "Gender",
             "Variant (Color/Size)",
+            "Nedap Size",
             "Location/Disposition",
             "Nedap Input Disposition",
             "D365 Expected Location",
             "Nedap Count",
             "D365 Count",
+            "D365 Counted",
             "Delta",
             "Discrepancy Source",
             "Root Cause Group",
@@ -1306,6 +1442,7 @@ def render_reconciliation_tab() -> None:
     view_df = view_df.sort_values(by="Delta", key=lambda s: s.abs(), ascending=False)
 
     total_expected = int(view_df["D365 Count"].sum())
+    total_counted = int(view_df["D365 Counted"].sum())
     total_scanned = int(view_df["Nedap Count"].sum())
     unique_expected_items = int(view_df.loc[view_df["D365 Count"].gt(0), "GTIN/Barcode"].nunique())
     unique_scanned_items = int(view_df.loc[view_df["Nedap Count"].gt(0), "GTIN/Barcode"].nunique())
@@ -1334,24 +1471,28 @@ def render_reconciliation_tab() -> None:
         return f"{(value / unique_expected_items * 100):.1f}%" if unique_expected_items else "0.0%"
 
     st.subheader("Executive Summary")
-    st.caption("Nedap provides RFID scanned counts, while D365 is treated as the expected baseline and variance source.")
-    s1, s2, s3, s4 = st.columns(4)
-    s1.metric("Total Expected Units (D365)", f"{total_expected:,}")
-    s2.metric("Total Scanned Units (Nedap)", f"{total_scanned:,}")
-    s3.metric("Total Unique Items Expected", f"{unique_expected_items:,}")
-    s4.metric("Total Unique Items Scanned", f"{unique_scanned_items:,}")
+    st.caption(
+        "D365 On-hand = expected (baseline) · Nedap = physical scan · D365 Counted = D365's recorded count · "
+        "Variance = Scanned − Expected."
+    )
+    s1, s2, s3, s4, s5 = st.columns(5)
+    s1.metric("Expected (D365 On-hand)", f"{total_expected:,}")
+    s2.metric("Counted (D365)", f"{total_counted:,}")
+    s3.metric("Scanned (Nedap)", f"{total_scanned:,}")
+    s4.metric("Unique Items (Expected)", f"{unique_expected_items:,}")
+    s5.metric("Unique Items (Scanned)", f"{unique_scanned_items:,}")
 
     s5, s6, s7, s8 = st.columns(4)
-    s5.metric("Total Matched Items", f"{total_matched_items:,}", delta=pct_items(total_matched_items))
-    s6.metric("Total Matched Quantity", f"{total_matched_quantity:,}", delta=pct_qty(total_matched_quantity))
-    s7.metric("Total Mismatched Items", f"{total_mismatched_items:,}", delta=pct_items(total_mismatched_items))
-    s8.metric("Total Mismatched Quantity", f"{total_mismatched_quantity:,}", delta=pct_qty(total_mismatched_quantity))
+    s5.metric("Matched Items", f"{total_matched_items:,}", delta=pct_items(total_matched_items))
+    s6.metric("Matched Qty", f"{total_matched_quantity:,}", delta=pct_qty(total_matched_quantity))
+    s7.metric("Mismatched Items", f"{total_mismatched_items:,}", delta=pct_items(total_mismatched_items))
+    s8.metric("Mismatched Qty", f"{total_mismatched_quantity:,}", delta=pct_qty(total_mismatched_quantity))
 
     s9, s10, s11, s12 = st.columns(4)
-    s9.metric("Total Overages [Surplus]", f"{total_overages:,}", delta=pct_qty(total_overages))
-    s10.metric("Total Underages [Deficits]", f"{total_underages:,}", delta=pct_qty(total_underages))
+    s9.metric("Overage (Surplus)", f"{total_overages:,}", delta=pct_qty(total_overages))
+    s10.metric("Underage (Deficit)", f"{total_underages:,}", delta=pct_qty(total_underages))
     s11.metric("Net Variance", f"{int(view_df['Delta'].sum()):+,}")
-    s12.metric("Match Rate %", f"{(total_matched_items / unique_expected_items * 100 if unique_expected_items else 0):.1f}%")
+    s12.metric("Match Rate", f"{(total_matched_items / unique_expected_items * 100 if unique_expected_items else 0):.1f}%")
 
     breakdown = (
         view_df.assign(
@@ -1367,7 +1508,7 @@ def render_reconciliation_tab() -> None:
         breakdown["Virtual Location"] = pd.Categorical(breakdown["Virtual Location"], categories=LOCATION_OPTIONS, ordered=True)
         breakdown = breakdown.sort_values("Virtual Location")
 
-    st.caption("Virtual Location Breakdown")
+    st.caption("Variance by location")
     st.dataframe(
         breakdown[["Virtual Location", "Matched Qty", "Overage Qty", "Underage Qty", "Net Variance"]],
         width="stretch",
@@ -1376,7 +1517,7 @@ def render_reconciliation_tab() -> None:
 
     location_options = ["All"] + LOCATION_OPTIONS
     selected_locations = []
-    st.sidebar.subheader("Location Segment")
+    st.sidebar.subheader("Locations")
     for loc in location_options:
         checked = st.sidebar.checkbox(loc, value=(loc == "All"))
         if checked:
@@ -1388,18 +1529,18 @@ def render_reconciliation_tab() -> None:
         location_filter_values = selected_locations
 
     statuses = st.sidebar.multiselect(
-        "Status Filter",
-        ["Match", "Surplus", "Missing", "Transfer"],
-        default=["Match", "Surplus", "Missing", "Transfer"],
+        "Status",
+        ["Match", "Surplus", "Missing"],
+        default=["Match", "Surplus", "Missing"],
     )
 
     root_cause_filter = st.sidebar.selectbox(
-        "Filter by Root Cause",
+        "Root cause",
         [ROOT_CAUSE_ALL, ROOT_CAUSE_PENDING, ROOT_CAUSE_MISALIGNMENT, ROOT_CAUSE_DEFICIT, ROOT_CAUSE_SURPLUS],
         index=0,
     )
 
-    search_term = st.sidebar.text_input("Live Search (GTIN / Barcode / Item Name)")
+    search_term = st.sidebar.text_input("Search (GTIN, barcode, or item)")
 
     filtered = view_df[
         view_df["Virtual Location"].isin(location_filter_values)
@@ -1442,29 +1583,68 @@ def render_reconciliation_tab() -> None:
     net_variance = int(view_df["Delta"].sum())
     match_rate = (total_matched_items / unique_expected_items * 100) if unique_expected_items else 0.0
 
-    st.subheader("Main Takeaways")
+    st.subheader("Takeaways")
     t1, t2, t3 = st.columns(3)
-    t1.metric("Discrepancy Lines", f"{discrepancy_lines:,}", delta=f"{discrepancy_rate:.1f}% of filtered scope")
+    t1.metric("Discrepancy Lines", f"{discrepancy_lines:,}", delta=f"{discrepancy_rate:.1f}% of lines")
     t2.metric("Units to Investigate", f"{units_to_investigate:,}")
-    t3.metric("Highest Impact Location", top_location, delta=f"{top_location_units:,} units")
+    t3.metric("Top Impact Location", top_location, delta=f"{top_location_units:,} units")
 
     if not discrepancy_df.empty:
-        st.caption("Top discrepancy lines for rapid remediation follow-up")
+        st.caption("Top discrepancies to review first")
         preview_cols = [
             "GTIN/Barcode", "Item Description", "Gender", "Variant (Color/Size)",
-            "D365 Expected Location", "Nedap Count", "D365 Count", "Delta",
+            "D365 Expected Location", "Nedap Count", "D365 Count", "D365 Counted", "Delta",
             "Discrepancy Source", "Suggested Retail Action",
         ]
         st.dataframe(
-            discrepancy_df[[c for c in preview_cols if c in discrepancy_df.columns]].head(10),
+            discrepancy_df[[c for c in preview_cols if c in discrepancy_df.columns]].head(10).rename(columns={"D365 Count": "D365 On-hand"}),
             width="stretch",
             hide_index=True,
         )
     else:
         st.success("No discrepancies in the current filtered scope. All lines are matched.")
 
-    st.subheader("Core Data Reconciliation Table")
-    st.caption("Variant-level alignment by GTIN/Barcode with cross-location variance intelligence and suggested actions.")
+    st.subheader("Ambiguous Size Items")
+    if size_anomaly_detail.empty:
+        st.success("No ambiguous sizes detected.")
+    else:
+        reconciled_items = int(
+            size_anomaly_detail.loc[size_anomaly_detail["Item also in D365"].eq("Yes"), "GTIN/Barcode"]
+            .astype(str).str.split(" :: ", n=1).str[0].nunique()
+        )
+        if rollup_incompatible:
+            resolution = (
+                "These are reconciled at **item level** above (shown as `(all sizes)`). "
+                "Toggle off in the sidebar to see them per size."
+            )
+        else:
+            resolution = (
+                "Item-level reconciliation is **off**, so these show as size-level discrepancies. "
+                "Enable it in the sidebar to match them by item."
+            )
+        st.caption(
+            "Nedap uses foot/kids size ranges (e.g. `W 8 - 10.5, M 7 - 9`, `12.5K-1K`) or `N/A`, while D365 uses "
+            "generic sizes (`XS/S/M/L`), so these can't match on `Size`. " + resolution
+        )
+        a1, a2, a3 = st.columns(3)
+        a1.metric("Ambiguous Lines", f"{len(size_anomaly_detail):,}")
+        a2.metric("Units Affected", f"{int(size_anomaly_detail['Nedap Count'].sum()):,}")
+        a3.metric("Items Folded", f"{reconciled_items:,}")
+        anomaly_cols = [
+            "GTIN/Barcode", "Item Description", "Gender", "Nedap Size",
+            "Size Anomaly", "Item also in D365", "Nedap Count",
+        ]
+        anomaly_view = size_anomaly_detail[anomaly_cols].sort_values(["Size Anomaly", "Item Description"])
+        st.dataframe(anomaly_view, width="stretch", hide_index=True)
+        st.download_button(
+            label="Download report (CSV)",
+            data=anomaly_view.to_csv(index=False).encode("utf-8"),
+            file_name=f"ambiguous_size_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+            mime="text/csv",
+        )
+
+    st.subheader("Reconciliation Table")
+    st.caption("Variant-level reconciliation by GTIN/Barcode with suggested actions.")
 
     display_df = filtered[
         [
@@ -1475,11 +1655,12 @@ def render_reconciliation_tab() -> None:
             "D365 Expected Location",
             "Nedap Count",
             "D365 Count",
+            "D365 Counted",
             "Delta",
             "Discrepancy Source",
             "Suggested Retail Action",
         ]
-    ]
+    ].rename(columns={"D365 Count": "D365 On-hand"})
 
     st.dataframe(
         build_styled_table(display_df),
@@ -1501,34 +1682,34 @@ def render_reconciliation_tab() -> None:
     )
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    st.subheader("Export Current View")
-    st.caption("Exports include the same filtered scope shown above, ready for validation and follow-up.")
+    st.subheader("Export")
+    st.caption("Exports match the filtered view above.")
 
     e1, e2, e3, e4 = st.columns(4)
     with e1:
         st.download_button(
-            label="Download Filtered View (CSV)",
+            label="Filtered view (CSV)",
             data=display_df.to_csv(index=False).encode("utf-8"),
             file_name=f"inventory_reconciliation_filtered_{timestamp}.csv",
             mime="text/csv",
         )
     with e2:
         st.download_button(
-            label="Download Filtered View (Excel)",
+            label="Filtered view (Excel)",
             data=to_excel_bytes(display_df, sheet_name="Filtered_View"),
             file_name=f"inventory_reconciliation_filtered_{timestamp}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
     with e3:
         st.download_button(
-            label="Download Discrepancies Only",
+            label="Discrepancies only (Excel)",
             data=to_excel_bytes(discrepancy_df, sheet_name="Discrepancies"),
             file_name=f"inventory_discrepancies_only_{timestamp}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
     with e4:
         st.download_button(
-            label="Download PDF Report",
+            label="PDF report",
             data=to_pdf_bytes(
                 view_df=display_df,
                 discrepancy_df=discrepancy_df,
@@ -1539,7 +1720,8 @@ def render_reconciliation_tab() -> None:
                 root_cause_filter=root_cause_filter,
                 search_term=search_term,
                 summary_metrics=[
-                    ("Total Expected Units (D365)", f"{total_expected:,}"),
+                    ("Total Expected Units (D365 On-hand)", f"{total_expected:,}"),
+                    ("Total Counted Units (D365)", f"{total_counted:,}"),
                     ("Total Scanned Units (Nedap)", f"{total_scanned:,}"),
                     ("Total Unique Items Expected", f"{unique_expected_items:,}"),
                     ("Total Unique Items Scanned", f"{unique_scanned_items:,}"),
@@ -1563,21 +1745,20 @@ def render_reconciliation_tab() -> None:
 
 
 def render_d365_compare_tab() -> None:
-    st.subheader("Compare D365 Inventory Journal Files")
+    st.subheader("Compare D365 Journals")
     st.caption(
-        "Upload two or more D365 .xlsx inventory journal files to compare the same items by Item number, Product name, and Size."
+        "Upload 2+ D365 journals to compare the same items by Item number, Product name, and Size."
     )
 
     compare_files = st.file_uploader(
-        "Upload D365 comparison files",
+        "D365 journal files (2 or more)",
         type=["xlsx"],
         accept_multiple_files=True,
         key="d365_compare_upload",
-        help="Example inputs include journal exports such as the MICV-Store files shared for this feature.",
     )
 
     if not compare_files:
-        st.info("Upload at least two D365 inventory journal files to compare item overlap and quantities.")
+        st.info("Upload 2+ D365 journal files to compare.")
         return
 
     if len(compare_files) < 2:
@@ -1590,7 +1771,7 @@ def render_d365_compare_tab() -> None:
         st.error(str(exc))
         return
 
-    st.caption("Uploaded file index")
+    st.caption("Uploaded files")
     st.dataframe(summary_df, width="stretch", hide_index=True)
 
     common_items = int(comparison_df["Present In All Files"].sum())
@@ -1599,7 +1780,7 @@ def render_d365_compare_tab() -> None:
     on_hand_variance_items = int(comparison_df["On-hand Range"].gt(0).sum())
 
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Compared Item Keys", f"{len(comparison_df):,}")
+    m1.metric("Item Keys", f"{len(comparison_df):,}")
     m2.metric("Present In All Files", f"{common_items:,}")
     m3.metric("Missing In Some Files", f"{partial_items:,}")
     m4.metric("Counted Differences", f"{counted_variance_items:,}")
@@ -1615,12 +1796,12 @@ def render_d365_compare_tab() -> None:
         key="compare_presence_filter",
     )
     difference_filter = f2.selectbox(
-        "Quantity filter",
+        "Quantity",
         ["All rows", "Counted differences only", "On-hand differences only", "Any quantity difference"],
         key="compare_difference_filter",
     )
     search_term = f3.text_input(
-        "Search by Item number, Product name, or Size",
+        "Search (item, name, or size)",
         key="compare_search_term",
     )
 
@@ -1665,21 +1846,21 @@ def render_d365_compare_tab() -> None:
     display_df["Present In All Files"] = display_df["Present In All Files"].map({True: "Yes", False: "No"})
 
     st.subheader("Comparison Table")
-    st.caption("Each file keeps its own On-hand and Counted quantities so you can review the same item across all submitted journals.")
+    st.caption("Each file keeps its own On-hand and Counted quantities for side-by-side review.")
     st.dataframe(display_df, width="stretch", hide_index=True)
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     x1, x2 = st.columns(2)
     with x1:
         st.download_button(
-            label="Download Comparison (CSV)",
+            label="Comparison (CSV)",
             data=display_df.to_csv(index=False).encode("utf-8"),
             file_name=f"d365_inventory_comparison_{timestamp}.csv",
             mime="text/csv",
         )
     with x2:
         st.download_button(
-            label="Download Comparison (Excel)",
+            label="Comparison (Excel)",
             data=to_excel_bytes(display_df, sheet_name="D365_Comparison"),
             file_name=f"d365_inventory_comparison_{timestamp}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1691,7 +1872,7 @@ def main() -> None:
     inject_custom_css()
 
     st.title("Inventory Reconciliation Dashboard")
-    st.caption("Use the tabs below for Nedap-vs-D365 reconciliation or direct D365 file-to-file comparison.")
+    st.caption("Reconcile a Nedap count against D365, or compare D365 journals directly.")
 
     reconciliation_tab, compare_tab = st.tabs(["Nedap vs D365", "Compare D365 Files"])
     with reconciliation_tab:

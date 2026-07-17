@@ -11,6 +11,7 @@ A local Streamlit web app to reconcile inventory counts between one Nedap iD Clo
 - Compares D365 files by `Item number`, `Product name`, and `Size`
 - Reports per-file quantities for `On-hand` and `Counted` across all submitted files
 - Auto-detects D365 virtual location mapping from filename, with manual sidebar override
+- Treats D365 `On-hand` as the expected inventory (reconciliation baseline), the Nedap file as the physical RFID scan, and D365 `Counted` as what D365 has recorded from the count. The variance (Delta) = Scanned − Expected. Summary shows **Expected (D365 On-hand)**, **Counted (D365)**, and **Scanned (Nedap)**
 - Aggregates counts and performs an outer-join reconciliation by Product ID and location bucket
 - When a D365 file has no Barcode/EAN/GTIN, matches on a composite variant key (`Item number` + `Size`, plus `Color` when both sources carry it) to preserve GTIN-level, size-aware granularity instead of collapsing every size of a style into one bucket
 - Computes delta and status:
@@ -18,6 +19,7 @@ A local Streamlit web app to reconcile inventory counts between one Nedap iD Clo
   - `Surplus` when delta is positive
   - `Missing` when delta is negative
 - Provides dashboard KPIs, filters, searchable table, and discrepancy highlighting
+- Detects items whose Nedap `Size` uses a different vocabulary than D365 (gender-prefixed foot ranges, kids ranges, dual-gender ranges, or `N/A`) and, by default, reconciles those items at **item level** (all sizes combined) so they no longer produce false size-level discrepancies; a sidebar toggle switches this off. Affected items are listed in a separate "Ambiguous / Non-Standard Size Items" table
 - Exports filtered outputs as CSV, Excel, discrepancy-only Excel, and PDF report
 
 ## Tech Stack
@@ -71,8 +73,10 @@ streamlit run inspect_data.py
 ## Notes
 
 - If more than 4 D365 files are uploaded, only the first 4 are processed.
+- The D365 journal has two quantity columns: `On-hand` = expected inventory (the reconciliation baseline) and `Counted` = what D365 recorded from the physical count. The Nedap file is the RFID scan (physical). The reconciliation Delta compares the Nedap scan against D365 `On-hand`; `Counted` is surfaced as a separate metric/column (in some journals `Counted` may still equal `On-hand` if the count has not been posted in D365 yet).
 - Nedap uploads support `.xlsx` and `.csv`; D365 uploads use `.xlsx`.
 - D365 inventory journals usually omit a Barcode/EAN/GTIN. In that case the app reconstructs the variant identity from `Item number` + `Size` (a GTIN encodes item, size, and color, and the color is already embedded in the D365/Nedap article code). `Color` is only added to the key when both the Nedap and D365 files provide a distinct color column.
 - Size values are normalized before matching: D365 records the default bra cup explicitly (e.g. `M A-C`) while Nedap omits it (e.g. `M`), so the default `A-C` cup is stripped so the same physical variant reconciles. Larger cups (e.g. `M D-DD`) are kept by both systems and remain distinct.
 - The tables include a separate `Gender` column (Men/Women/Unisex/Kids/Youth), sourced from the Nedap `Gender` field and, when absent, inferred from the item code. Same-name men's and women's styles are different item numbers/GTINs, not duplicates; the Gender column keeps them distinguishable.
+- Some items (socks, kids, one-size accessories) use different size vocabularies across systems: Nedap records granular, gender-prefixed foot ranges (e.g. `W 8 - 10.5, M 7 - 9`), kids ranges (e.g. `12.5K-1K`), or `N/A`, while D365 stores generic sizes (`XS/S/M/L`) or a single value. Because these cannot be matched on `Size`, the app reconciles such items at **item level** (item number with all sizes combined; rows show `(all sizes)`), which removes the phantom size-level discrepancies while conserving total counts. The behavior is controlled by the sidebar toggle "Reconcile size-incompatible items at item level", and the affected items are listed in the "Ambiguous / Non-Standard Size Items" report.
 - The D365 comparison tab expects these columns in each uploaded file: `Item number`, `Product name`, `Size`, `On-hand`, and `Counted`.
