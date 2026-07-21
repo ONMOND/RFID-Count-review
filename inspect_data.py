@@ -1284,12 +1284,13 @@ def render_reconciliation_tab() -> None:
     detected_file_locations = {
         file_obj.name: detect_d365_file_location(file_obj) for file_obj in d365_files
     }
-    locations_identifiable = all(detected_file_locations.values())
+    d365_locations_identifiable = all(detected_file_locations.values())
+    location_variance_available = False
 
-    st.sidebar.header("Mapping & Filters" if locations_identifiable else "Filters")
+    st.sidebar.header("Mapping & Filters" if d365_locations_identifiable else "Filters")
 
     file_location_map: Dict[str, str] = {}
-    if locations_identifiable:
+    if d365_locations_identifiable:
         for idx, file_obj in enumerate(d365_files):
             detected_location = detected_file_locations[file_obj.name]
             default_idx = LOCATION_OPTIONS.index(detected_location)
@@ -1370,9 +1371,6 @@ def render_reconciliation_tab() -> None:
         st.error(str(exc))
         return
 
-    if not locations_identifiable:
-        nedap_agg = collapse_to_overall_inventory(nedap_agg, ["Nedap Count"])
-
     d365_master = pd.concat(d365_aggregates, ignore_index=True)
     d365_agg = (
         d365_master.groupby(["GTIN/Barcode", "Location/Disposition"], as_index=False)
@@ -1386,6 +1384,22 @@ def render_reconciliation_tab() -> None:
             }
         )
     )
+    d365_location_breakdown = (
+        d365_agg.groupby("Location/Disposition", as_index=False)
+        .agg({"D365 Count": "sum", "D365 Counted": "sum"})
+        .rename(
+            columns={
+                "Location/Disposition": "D365 Warehouse",
+                "D365 Count": "Expected (On-hand)",
+                "D365 Counted": "Counted",
+            }
+        )
+    )
+
+    # Nedap does not carry a key that maps a scan to a D365 warehouse. Reconcile
+    # both sources overall so warehouse rows cannot create false variances.
+    nedap_agg = collapse_to_overall_inventory(nedap_agg, ["Nedap Count"])
+    d365_agg = collapse_to_overall_inventory(d365_agg, ["D365 Count", "D365 Counted"])
 
     # --- Size-incompatibility handling ---------------------------------------
     # Flag Nedap sizes that use a different vocabulary than D365 (socks, kids,
@@ -1530,7 +1544,6 @@ def render_reconciliation_tab() -> None:
         view_df.groupby("GTIN/Barcode", as_index=False)
         .agg({"Nedap Count": "sum", "D365 Count": "sum"})
     )
-    item_rollup = item_rollup[item_rollup["D365 Count"].gt(0)].copy()
     item_rollup["Item Delta"] = item_rollup["Nedap Count"] - item_rollup["D365 Count"]
 
     surplus_rows = view_df[view_df["Status"].eq("Surplus")]
@@ -1541,31 +1554,74 @@ def render_reconciliation_tab() -> None:
     total_overages = int(surplus_rows["Delta"].clip(lower=0).sum())
     total_underages = int(missing_rows["Delta"].abs().sum())
     total_mismatched_quantity = int(total_overages + total_underages)
-    total_matched_quantity = int(max(total_expected - total_underages, 0))
+    total_matched_quantity = int(view_df[["Nedap Count", "D365 Count"]].min(axis=1).sum())
+    total_discrepancy_lines = int(view_df["Status"].ne("Match").sum())
+    total_compared_items = int(len(item_rollup))
+    match_rate = (total_matched_items / total_compared_items * 100) if total_compared_items else 0.0
 
     def pct_qty(value: int) -> str:
         return f"{(value / total_expected * 100):.1f}%" if total_expected else "0.0%"
 
     def pct_items(value: int) -> str:
-        return f"{(value / unique_expected_items * 100):.1f}%" if unique_expected_items else "0.0%"
+        return f"{(value / total_compared_items * 100):.1f}%" if total_compared_items else "0.0%"
 
     st.subheader("Executive Summary")
     st.caption(
         "D365 On-hand = expected (baseline) · Nedap = physical scan · D365 Counted = D365's recorded count · "
         "Variance = Scanned − Expected."
     )
-    s1, s2, s3 = st.columns(3)
-    s1.metric("Expected (D365 On-hand)", f"{total_expected:,}")
-    s2.metric("Counted (D365)", f"{total_counted:,}")
-    s3.metric("Scanned (Nedap)", f"{total_scanned:,}")
+    net_variance = int(view_df["Delta"].sum())
+    s1, s2, s3, s4 = st.columns(4)
+    s1.metric(
+        "Net Variance",
+        f"{net_variance:+,}",
+        delta=f"{(net_variance / total_expected * 100 if total_expected else 0):+.1f}% of expected",
+        delta_color="off",
+        help="Total scanned units minus total expected units.",
+    )
+    s2.metric(
+        "Units to Investigate",
+        f"{total_mismatched_quantity:,}",
+        delta=f"{pct_qty(total_mismatched_quantity)} of expected",
+        delta_color="off",
+        help="Total surplus plus total deficits.",
+    )
+    s3.metric(
+        "Match Rate",
+        f"{match_rate:.1f}%",
+        delta=f"{total_matched_items:,} balanced items",
+        delta_color="off",
+        help="Balanced item keys divided by all compared item keys.",
+    )
+    s4.metric(
+        "Mismatched Items",
+        f"{total_mismatched_items:,}",
+        delta=f"{pct_items(total_mismatched_items)} of compared",
+        delta_color="off",
+        help="Compared item keys whose scanned and expected quantities differ.",
+    )
 
-    st.caption("Reconciliation outcome")
-    s4, s5 = st.columns(2)
-    s4.metric("Net Variance", f"{int(view_df['Delta'].sum()):+,}")
-    s5.metric("Match Rate", f"{(total_matched_items / unique_expected_items * 100 if unique_expected_items else 0):.1f}%")
-    s6, s7 = st.columns(2)
-    s6.metric("Items to Investigate", f"{total_mismatched_items:,}", delta=pct_items(total_mismatched_items))
-    s7.metric("Units to Investigate", f"{total_mismatched_quantity:,}", delta=pct_qty(total_mismatched_quantity))
+    with st.expander("Supporting metrics"):
+        supporting_metrics = pd.DataFrame(
+            [
+                ("Expected Units (D365)", f"{total_expected:,}", "Reconciliation baseline"),
+                ("Counted Units (D365)", f"{total_counted:,}", f"{pct_qty(total_counted)} of expected"),
+                ("Scanned Units (Nedap)", f"{total_scanned:,}", f"{pct_qty(total_scanned)} of expected"),
+                ("Balanced / Matched Quantity", f"{total_matched_quantity:,}", f"{pct_qty(total_matched_quantity)} of expected"),
+                ("Total Surplus", f"{total_overages:,}", f"{pct_qty(total_overages)} of expected"),
+                ("Total Deficits", f"{total_underages:,}", f"{pct_qty(total_underages)} of expected"),
+                ("Unique Items Expected", f"{unique_expected_items:,}", "D365 item keys"),
+                ("Unique Items Scanned", f"{unique_scanned_items:,}", "Nedap item keys"),
+                ("Balanced / Matched Items", f"{total_matched_items:,}", f"{pct_items(total_matched_items)} of compared"),
+                (
+                    "Discrepancy Lines",
+                    f"{total_discrepancy_lines:,}",
+                    f"{(total_discrepancy_lines / len(view_df) * 100 if len(view_df) else 0):.1f}% of lines",
+                ),
+            ],
+            columns=["Metric", "Value", "Context"],
+        )
+        st.dataframe(supporting_metrics, width="stretch", hide_index=True)
 
     breakdown = (
         view_df.assign(
@@ -1581,14 +1637,22 @@ def render_reconciliation_tab() -> None:
         breakdown["Virtual Location"] = pd.Categorical(breakdown["Virtual Location"], categories=LOCATION_OPTIONS, ordered=True)
         breakdown = breakdown.sort_values("Virtual Location")
 
-    if locations_identifiable:
-        st.caption("Variance by location")
+    if d365_locations_identifiable:
+        d365_location_breakdown["D365 Warehouse"] = pd.Categorical(
+            d365_location_breakdown["D365 Warehouse"], categories=LOCATION_OPTIONS, ordered=True
+        )
+        d365_location_breakdown = d365_location_breakdown.sort_values("D365 Warehouse")
+        st.caption("D365 inventory by warehouse")
         st.dataframe(
-            breakdown[["Virtual Location", "Matched Qty", "Overage Qty", "Underage Qty", "Net Variance"]],
+            d365_location_breakdown,
             width="stretch",
             hide_index=True,
         )
+        st.caption(
+            "Nedap scans are not assigned to D365 warehouses, so variance is calculated only for total inventory."
+        )
 
+    if location_variance_available:
         location_options = ["All"] + LOCATION_OPTIONS
         selected_locations = []
         st.sidebar.subheader("Locations")
@@ -1611,7 +1675,7 @@ def render_reconciliation_tab() -> None:
     )
 
     root_cause_options = [ROOT_CAUSE_ALL, ROOT_CAUSE_DEFICIT, ROOT_CAUSE_SURPLUS]
-    if locations_identifiable:
+    if location_variance_available:
         root_cause_options[1:1] = [ROOT_CAUSE_PENDING, ROOT_CAUSE_MISALIGNMENT]
     root_cause_filter = st.sidebar.selectbox("Root cause", root_cause_options, index=0)
 
@@ -1656,13 +1720,12 @@ def render_reconciliation_tab() -> None:
     total_nedap = total_scanned
     total_d365 = total_expected
     net_variance = int(view_df["Delta"].sum())
-    match_rate = (total_matched_items / unique_expected_items * 100) if unique_expected_items else 0.0
 
     st.subheader("Filtered View Highlights")
     st.caption("Updates with the sidebar filters.")
     t1, t2 = st.columns(2)
     t1.metric("Discrepancy Lines", f"{discrepancy_lines:,}", delta=f"{discrepancy_rate:.1f}% of lines")
-    if locations_identifiable:
+    if location_variance_available:
         t2.metric("Top Impact Location", top_location, delta=f"{top_location_units:,} units")
     else:
         t2.metric("Filtered Units to Investigate", f"{units_to_investigate:,}")
@@ -1688,7 +1751,7 @@ def render_reconciliation_tab() -> None:
 
     st.subheader("Reconciled Items")
     st.caption(
-        "Nedap and D365 values are aligned on each row. Use Status or Root cause in the sidebar to focus the table."
+        "Includes balanced matches for a complete audit trail. Use the Status filter to show only Surplus or Missing rows."
     )
 
     display_df = filtered[
@@ -1723,7 +1786,7 @@ def render_reconciliation_tab() -> None:
     )
 
     discrepancy_legend = []
-    if locations_identifiable:
+    if location_variance_available:
         discrepancy_legend.extend(
             [
                 '<span class="status-chip" style="background:#e6f4ff;color:#0f4c81">Net-Zero Cross-Location Variance</span>',
@@ -1774,7 +1837,7 @@ def render_reconciliation_tab() -> None:
                 discrepancy_df=discrepancy_df,
                 nedap_file_name=nedap_file.name,
                 d365_file_names=[f.name for f in d365_files],
-                location_filter_values=(location_filter_values if locations_identifiable else []),
+                location_filter_values=(location_filter_values if location_variance_available else []),
                 statuses=statuses,
                 root_cause_filter=root_cause_filter,
                 search_term=search_term,
@@ -1792,16 +1855,16 @@ def render_reconciliation_tab() -> None:
                     ("Total Underages [Deficits]", f"{total_underages:,} ({pct_qty(total_underages)})"),
                     ("Net Variance", f"{net_variance:+,}"),
                     ("Match Rate %", f"{match_rate:.1f}%"),
-                    ("Discrepancy Lines", f"{discrepancy_lines:,} ({discrepancy_rate:.1f}% of filtered scope)"),
-                    ("Units to Investigate", f"{units_to_investigate:,}"),
+                    ("Discrepancy Lines (Filtered)", f"{discrepancy_lines:,} ({discrepancy_rate:.1f}% of filtered scope)"),
+                    ("Units to Investigate (Filtered)", f"{units_to_investigate:,}"),
                     *(
                         [("Highest Impact Location", f"{top_location} ({top_location_units:,} units)")]
-                        if locations_identifiable else []
+                        if location_variance_available else []
                     ),
                 ],
                 location_breakdown=(
                     breakdown[["Virtual Location", "Matched Qty", "Overage Qty", "Underage Qty", "Net Variance"]]
-                    if locations_identifiable else pd.DataFrame()
+                    if location_variance_available else pd.DataFrame()
                 ),
             ),
             file_name=f"inventory_reconciliation_report_{timestamp}.pdf",
